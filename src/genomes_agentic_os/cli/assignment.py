@@ -57,13 +57,15 @@ def handle(args: argparse.Namespace) -> int:
             connect = db.connect_readonly
         else:
             if args.input == "-":
-                raw = sys.stdin.read(65537)
+                raw = getattr(sys.stdin, "buffer", sys.stdin).read(65537)
+                if isinstance(raw, str):
+                    raw = raw.encode("utf-8")
             else:
-                with Path(args.input).open(encoding="utf-8") as stream:
+                with Path(args.input).open("rb") as stream:
                     raw = stream.read(65537)
             if len(raw) > 65536:
                 raise ValueError("input exceeds 64 KiB")
-            data = json.loads(raw)
+            data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("expected an object")
             connect = db.connect
@@ -79,7 +81,7 @@ def handle(args: argparse.Namespace) -> int:
             result = result["decision"]
         print(json.dumps(result, sort_keys=True))
         return 0
-    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error, db.StateDbError) as exc:
+    except (KeyError, RecursionError, TypeError, ValueError, OSError, sqlite3.Error, db.StateDbError) as exc:
         # Validation messages are controlled by this package. Do not print raw JSON or SQL.
         message = str(exc) if type(exc) is ValueError else "invalid request or unavailable state"
         print(f"assignment doctor: {message}", file=sys.stderr)

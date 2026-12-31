@@ -101,3 +101,21 @@ def test_malformed_timestamp_is_private(active, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     assert main(["doctor", "--root", str(active), "assignment", "observe"]) == 2
     assert "private worker message" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("use_file", [False, True])
+def test_request_limit_is_utf8_bytes_and_nesting_is_bounded(active, monkeypatch, capsys, use_file):
+    args = ["doctor", "--root", str(active), "assignment", "register"]
+    request = active / "request.json"
+    if use_file:
+        args.extend(["--input", str(request)])
+    for raw, reason in ((json.dumps({"objective": "漢" * 22000}, ensure_ascii=False), "64 KiB"),
+                        ("[" * 2000 + "]" * 2000, "invalid request")):
+        if use_file:
+            request.write_text(raw, encoding="utf-8")
+        else:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+        assert main(args) == 2
+        error = capsys.readouterr().err
+        assert reason in error
+        assert "漢" not in error
