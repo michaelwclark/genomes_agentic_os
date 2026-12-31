@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import traceback
 from typing import Any
 
@@ -122,9 +124,36 @@ def collect_tool_calls(value: Any, *, found: list[dict[str, Any]]) -> None:
             collect_tool_calls(item, found=found)
 
 
+def session_key(session: str) -> str:
+    return hashlib.sha256(session.encode("utf-8")).hexdigest()[:20]
+
+
+def session_stem(base: str, payload: dict[str, Any], source: Path | None) -> str:
+    """Keep retries stable, distinct attempts separate and untrusted IDs out of paths."""
+    session = payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id") or payload.get("threadId")
+    attempt = payload.get("attempt_id") or payload.get("attemptId") or payload.get("attempt")
+    # A Stop without a readable transcript must not replace previously captured evidence.
+    identity = str(source) if source else "missing"
+    if not session and not source:
+        identity = json.dumps(payload, sort_keys=True)
+    stream = session_key(json.dumps([identity, attempt]))
+    return f"{base[:190]}_s-{session_key(str(session or ''))}-{stream}"
+
+
+def atomic_text(path: Path, text: str) -> None:
+    """Publish a complete file even if another Stop is retrying the same session."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 def write_jsonl(path: Path, rows: list[Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows), encoding="utf-8")
+    atomic_text(path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
 
 
 def write_tool_call_markdown(
@@ -152,7 +181,7 @@ def write_tool_call_markdown(
     for index, call in enumerate(tool_calls, start=1):
         name = call.get("name") or call.get("toolName") or call.get("recipient_name") or call.get("type") or "tool_call"
         lines.append(f"{index}. `{name}`")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_text(path, "\n".join(lines) + "\n")
 
 
 def project_root_for_context(root: Path, context: dict[str, str]) -> Path | None:
@@ -196,8 +225,7 @@ def destination_for_payload(root: Path, cwd: Path, transcript_path: Path | None,
                 continue
             return project_root / "logs" / "conversations", project_root.name
 
-    fallback_slug = slugify_work_id(str(payload.get("session_id") or payload.get("sessionId") or "conversation"))
-    return root / "harness" / "logs" / "conversations", fallback_slug
+    return root / "harness" / "logs" / "conversations", "conversation"
 
 
 def conversation_log_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -221,11 +249,12 @@ def conversation_log_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         policy=policy,
         scope="conversation_logs",
     )
+    rows = parse_jsonl(transcript_path) if transcript_path else []
+    base = session_stem(base, payload, transcript_path if rows else None)
     raw_path = destination / f"{base}.jsonl"
     tool_jsonl_path = destination / f"{base}_tool_calls.jsonl"
     tool_md_path = destination / f"{base}_tool_calls.md"
 
-    rows = parse_jsonl(transcript_path) if transcript_path else []
     redacted_rows = [redact_json(row) for row in rows]
     raw_text = "\n".join(json.dumps(row, sort_keys=True) for row in rows)
     redacted = raw_text != "\n".join(json.dumps(row, sort_keys=True) for row in redacted_rows)

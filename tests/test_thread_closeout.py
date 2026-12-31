@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 import yaml
 
 from genomes_agentic_os.cli import main
+from genomes_agentic_os.conversation_logging import conversation_log_from_payload
+from genomes_agentic_os.thread_closeout import close_thread
 
 
 def work_item_root(root: Path) -> Path:
@@ -886,3 +891,90 @@ def test_thread_end_succeeds_despite_readiness_findings(tmp_path: Path) -> None:
 
     payload = yaml.safe_load((closeout_root / "thread-closeout.yml").read_text(encoding="utf-8"))
     assert payload["thread"]["id"] == closeout_root.name
+
+
+def test_concurrent_stop_and_retry_keep_matching_session_evidence(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "agentic_os"
+    work = create_project_with_work_item(root)
+    monkeypatch.setenv("AGENTIC_OS_ROOT", str(root))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    hook = root / "harness" / "hooks" / "conversation-auto-log.py"
+    assert hook.is_file()
+    logs = work / "logs" / "conversations"
+    # Both IDs normalize to the same slug. Concurrent delivery and duplicate
+    # deliveries must leave one complete set per source, also in the package API.
+    sessions = ("case-one", "case_one")
+    payloads = []
+    for index, session in enumerate(sessions):
+        name = f"input-{index}.jsonl"
+        (work / name).write_text(
+            json.dumps({
+                "timestamp": "2025-02-01T00:00:00Z",
+                "type": "session_meta",
+                "payload": {"timestamp": f"2025-01-0{index + 1}T11:00:00+01:00", "id": session},
+            }) + "\n"
+            + json.dumps({"type": "function_call", "name": f"tool_{index}", "arguments": {}}) + "\n",
+            encoding="utf-8",
+        )
+        payloads.append({"cwd": str(work), "session_id" if index == 0 else "sessionId": session, "transcriptPath": name})
+
+    def stop(payload):
+        result = subprocess.run(
+            [sys.executable, str(hook)], input=json.dumps(payload), capture_output=True, text=True, check=True
+        )
+        assert json.loads(result.stdout) == {}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(stop, payloads * 2))
+    assert len(list(logs.glob("*.jsonl"))) == 4
+    assert len(list(logs.glob("*_tool_calls.md"))) == 2
+    assert not (work / "artifacts" / "thread-closeouts").exists()
+    files = set(logs.glob("*"))
+    for index, payload in enumerate(payloads):
+        group = [file for file in files if f"tool_{index}" in file.read_text()]
+        assert len(group) == 3
+        assert all(f"tool_{1-index}" not in file.read_text() for file in group)
+        result = conversation_log_from_payload(payload)
+        assert {Path(result[key]) for key in ("raw_transcript", "tool_calls_jsonl", "tool_calls_markdown")} == set(group)
+    retry = dict(payloads[0], attempt=2)
+    stop(retry)
+    stop(retry)
+    assert len(list(logs.glob("*_tool_calls.md"))) == 3
+    # A provider can reuse a transcript location for another session.
+    stop(dict(payloads[0], session_id="another-session"))
+    assert len(list(logs.glob("*_tool_calls.md"))) == 4
+    snapshot = {p: p.read_bytes() for p in files}
+    stop(dict(payloads[0], transcriptPath="missing.jsonl"))
+    assert {p: p.read_bytes() for p in files} == snapshot
+
+    blocked = close_thread(root, thread_id=sessions[1], cwd=work, next_action="Await review", skip_notion=True)
+    assert blocked["final_state"] == "blocked"
+    path = Path(blocked["files"]["thread_closeout"])
+    pending = yaml.safe_load(path.read_text())
+    assert pending["closeout"]["blockers"] == ["Await review"]
+    assert pending["thread"]["started_at"] == "2025-01-02T10:00:00Z"
+    assert pending["thread"]["start_source"] == "transcript"
+    assert pending["thread"]["finished_at"] > pending["thread"]["started_at"]
+
+    done = close_thread(root, thread_id=sessions[1], cwd=work, next_action=None, skip_notion=True)
+    assert done["final_state"] == "finalized"
+    final = yaml.safe_load(path.read_text())
+    assert final["closeout"]["blockers"] == []
+    state = yaml.safe_load(Path(done["files"]["thread"]).read_text())["thread"]
+    for key in ("started_at", "finished_at", "start_source"):
+        assert state[key] == final["thread"][key]
+    assert state["started_at"] == pending["thread"]["started_at"]
+    rows = [json.loads(line) for line in Path(done["files"]["evidence"]).read_text().splitlines()]
+    assert [row["final_state"] for row in rows] == ["blocked", "finalized"]
+
+
+def test_without_transcript_observed_closeout_start_survives_retry(tmp_path: Path) -> None:
+    root = tmp_path / "os"
+    first = close_thread(root, thread_id="no-source", cwd=root, skip_notion=True)
+    thread = yaml.safe_load(Path(first["files"]["thread"]).read_text())["thread"]
+    assert thread["start_source"] == "closeout_observed"
+    assert thread["started_at"] < thread["finished_at"]
+    again = close_thread(root, thread_id="no-source", cwd=root, skip_notion=True)
+    updated = yaml.safe_load(Path(again["files"]["thread_closeout"]).read_text())["thread"]
+    assert updated["started_at"] == thread["started_at"]
+    assert updated["finished_at"] > thread["finished_at"]

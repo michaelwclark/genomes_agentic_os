@@ -154,6 +154,15 @@ def supervise_tick(root: str | Path, *, dry_run: bool = True) -> dict[str, Any]:
         ),
     )
 
+    # The optional assignment observer never owns dispatch, recovery or tick success.
+    if (Path(root).expanduser() / "config" / "agentic-doctor.json").is_file():
+        from .assignment_doctor import tick
+        try:
+            observation = tick(root, dry_run=dry_run)
+        except Exception as exc:
+            observation = {"ok": False, "status": type(exc).__name__}
+        steps.append({"step": "assignment_doctor", "ok": observation["ok"], "summary": _summarize(observation)})
+
     # Health is read-only — collected every tick, never gates mutation.
     try:
         health = runtime_doctor(root)
@@ -161,7 +170,7 @@ def supervise_tick(root: str | Path, *, dry_run: bool = True) -> dict[str, Any]:
         health = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     steps.append({"step": "health", "ok": bool(health.get("ok")), "summary": _summarize(health)})
 
-    mutating_ok = all(step["ok"] for step in steps if step["step"] != "health")
+    mutating_ok = all(step["ok"] for step in steps if step["step"] not in {"health", "assignment_doctor"})
     return {
         "tick": _utc_now(),
         "root": str(Path(root).expanduser()),

@@ -9,6 +9,7 @@ from ..cli_help import AosHelpFormatter, env_epilog
 from ..doctor import doctor, doctor_all, format_doctor_result
 from ..migrations import format_migration_result, migrate_apply, migrate_plan
 
+from . import assignment
 from ._shared import DEFAULT_ROOT
 
 
@@ -88,6 +89,7 @@ def register(subparsers) -> None:
         help="Probe each registered host with ssh -o BatchMode=yes <alias> true and report unreachable hosts as warnings.",
     )
     doctor_parser.set_defaults(handler=handle_doctor)
+    assignment.register(doctor_parser)
 
     migrate_parser = subparsers.add_parser("migrate", help="Plan and apply explicit migrations.")
     migrate_subparsers = migrate_parser.add_subparsers(dest="migrate_command", required=True)

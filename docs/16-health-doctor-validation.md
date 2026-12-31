@@ -24,9 +24,11 @@ Health checking in the Agentic OS is split into two distinct concerns:
    projects, runtime registries, integrations) in a healthy state? `doctor` and
    the family of subsystem doctors answer this, each scoped to one part of the OS.
 
-Neither command mutates your root by default. `doctor --fix-missing` is the
-one additive exception: it creates missing managed files without overwriting
-anything.
+The plain commands inspect your root. `doctor --fix-missing` creates missing
+managed files. `doctor --all` records subsystem snapshots and regression events.
+[Agentic Doctor](assignment-doctor.md) adds opt-in assignment observation,
+independent evidence review and advisory recovery under `doctor assignment`.
+The existing supervisor owns periodic review.
 
 ### Compose pressure remains proposal-only
 

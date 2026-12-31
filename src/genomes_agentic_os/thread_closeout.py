@@ -8,10 +8,12 @@ import json
 from pathlib import Path
 import re
 from typing import Any
+from uuid import uuid4
 
 import yaml
 
 from .artifact_naming import dated_name, load_artifact_naming_policy
+from .conversation_logging import atomic_text, session_key
 from .lifecycle import (
     ACTIVE_WORK_ITEM_STATES,
     WorkItemRecord,
@@ -49,13 +51,10 @@ def format_thread_closeout_result(result: dict[str, Any]) -> str:
 def safe_thread_id(value: str | None, *, root: str | Path | None = None) -> str:
     started_at = datetime.now(timezone.utc)
     if value:
-        text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", value).strip("._-")
-        if text:
-            base = text
-        else:
-            base = f"{started_at.strftime('%H%M%SZ')}-thread-closeout"
+        text = re.sub(r"[^a-zA-Z0-9_.-]+", "_", value).strip("._-")[:190]
+        base = text if text == value else f"{text or 'thread'}-{session_key(value)}"
     else:
-        base = f"{started_at.strftime('%H%M%SZ')}-thread-closeout"
+        base = f"{started_at.strftime('%H%M%SZ')}-thread-closeout-{uuid4().hex[:12]}"
     return dated_name(
         base,
         when=started_at,
@@ -77,18 +76,19 @@ def append_once(path: Path, content: str) -> bool:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     separator = "" if not existing or existing.endswith("\n") else "\n"
-    path.write_text(f"{existing}{separator}{content}", encoding="utf-8")
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(separator + content)
     return True
 
 
 def write_yaml(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    atomic_text(path, yaml.safe_dump(payload, sort_keys=False))
 
 
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    atomic_text(path, text)
 
 
 def append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -425,13 +425,71 @@ def memory_rows(timestamp: str, memory_receipts: list[str], work_level: str) -> 
     ]
 
 
+def _thread_start(
+    target: CloseoutTarget, root: Path, session: str | None, observed: datetime
+) -> tuple[str, str]:
+    """Resolve a start only from this thread. Never use a shared work item's creation time."""
+    starts = [(observed, "closeout_observed")]
+
+    def consider(value: Any, source: str) -> bool:
+        try:
+            instant = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if instant.tzinfo is None or instant > observed:
+            return False
+        starts.append((instant.astimezone(timezone.utc), source))
+        return True
+
+    prior = target.artifact_root / "thread.yml"
+    if prior.is_file() and not prior.is_symlink():
+        try:
+            state = load_yaml_mapping(prior).get("thread")
+            if isinstance(state, dict) and state.get("id") == target.artifact_root.name:
+                source = state.get("start_source")
+                consider(state.get("started_at"), source if source in ("closeout_observed", "transcript") else "prior_receipt")
+        except (OSError, ValueError, yaml.YAMLError):
+            pass
+
+    if session:
+        logs = target.work_item.conversation_logs_path if target.work_item else root / "harness" / "logs" / "conversations"
+        for path in logs.glob(f"*_s-{session_key(session)}-*.jsonl"):
+            if path.name.endswith("_tool_calls.jsonl") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                # Session metadata precedes messages in Codex and Claude transcripts.
+                # Bound reads even for a very large transcript or malformed first line.
+                with path.open("rb") as stream:
+                    for line in stream.read(65536).splitlines():
+                        try:
+                            event = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        meta = event.get("payload")
+                        if event.get("type") == "session_meta" and isinstance(meta, dict):
+                            if meta.get("id") and meta["id"] != session:
+                                break
+                            if consider(meta.get("timestamp"), "transcript"):
+                                break
+                        if consider(event.get("timestamp"), "transcript"):
+                            break
+            except OSError:
+                continue
+    start, source = min(starts, key=lambda item: item[0])
+    return start.isoformat().replace("+00:00", "Z"), source
+
+
 def closeout_markdown(
     *,
     thread_id: str,
     mode: str,
     work_level: str,
     final_state: str,
-    timestamp: str,
+    started_at: str,
+    start_source: str,
+    finished_at: str,
     summary: str,
     source_of_truth: list[Path],
     receipts: list[str],
@@ -451,7 +509,8 @@ def closeout_markdown(
 | Mode | `{mode}` |
 | Work Level | `{work_level}` |
 | Final State | `{final_state}` |
-| Finished At | `{timestamp}` |
+| Started At | `{started_at}` ({start_source}) |
+| Finished At | `{finished_at}` |
 
 ## Result
 
@@ -489,7 +548,9 @@ def closeout_markdown(
 def thread_state_payload(
     *,
     thread_id: str,
-    timestamp: str,
+    started_at: str,
+    start_source: str,
+    finished_at: str,
     work_level: str,
     routed_layer: Path,
     active_work_item: Path | None,
@@ -502,8 +563,9 @@ def thread_state_payload(
         "schema_version": 1,
         "thread": {
             "id": thread_id,
-            "started_at": timestamp,
-            "finished_at": timestamp,
+            "started_at": started_at,
+            "start_source": start_source,
+            "finished_at": finished_at,
             "work_level": work_level,
             "routed_layer": path_for_display(routed_layer),
             "active_work_item": path_for_display(active_work_item) if active_work_item else None,
@@ -535,11 +597,14 @@ def thread_state_payload(
 def closeout_payload(
     *,
     thread_id: str,
+    source_session_key: str | None,
     work_level: str,
     mode: str,
     routed_layer: Path,
     active_work_item: Path | None,
-    timestamp: str,
+    started_at: str,
+    start_source: str,
+    finished_at: str,
     final_state: str,
     summary: str,
     source_of_truth: list[Path],
@@ -554,10 +619,12 @@ def closeout_payload(
             "id": thread_id,
             "work_level": work_level,
             "closeout_mode": mode,
+            "source_session_key": source_session_key,
             "routed_layer": path_for_display(routed_layer),
             "active_work_item": path_for_display(active_work_item) if active_work_item else None,
-            "started_at": timestamp,
-            "finished_at": timestamp,
+            "started_at": started_at,
+            "start_source": start_source,
+            "finished_at": finished_at,
         },
         "closeout": {
             "final_state": final_state,
@@ -683,9 +750,10 @@ def close_thread(
     if mode == "archive" and not allow_blocked_archive and not next_action_is_clear(next_action):
         raise ValueError("archive refused: unresolved --next-action requires --allow-blocked-archive")
 
+    observed = datetime.now(timezone.utc)
     os_root = expand_path(root)
     resolved_thread_id = safe_thread_id(thread_id, root=root)
-    timestamp = now_iso()
+    timestamp = observed.isoformat().replace("+00:00", "Z")
     target = resolve_target(
         os_root,
         resolved_thread_id,
@@ -696,6 +764,7 @@ def close_thread(
         cwd=Path(cwd).expanduser() if cwd else Path.cwd(),
     )
 
+    started_at, start_source = _thread_start(target, os_root, thread_id, observed)
     final_state = mode_final_state(mode, next_action)
     closeout_summary = summary or f"Thread finalized in {mode} mode."
     validations = list(validations or [])
@@ -748,11 +817,19 @@ def close_thread(
         "memory-write-receipts.jsonl",
         "notion-sync.md",
     ]
+    finished_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    # The YAML files describe the latest decision. Keep earlier blocked outcomes
+    # in the append-only evidence when a coordinator retries finalization.
+    for row in evidence:
+        row["final_state"] = final_state
+        row["finished_at"] = finished_at
     write_yaml(
         target.artifact_root / "thread.yml",
         thread_state_payload(
             thread_id=resolved_thread_id,
-            timestamp=timestamp,
+            started_at=started_at,
+            start_source=start_source,
+            finished_at=finished_at,
             work_level=resolved_work_level,
             routed_layer=target.root,
             active_work_item=target.work_item.path if target.work_item else None,
@@ -766,11 +843,14 @@ def close_thread(
         target.artifact_root / "thread-closeout.yml",
         closeout_payload(
             thread_id=resolved_thread_id,
+            source_session_key=session_key(thread_id) if thread_id else None,
             work_level=resolved_work_level,
             mode=mode,
             routed_layer=target.root,
             active_work_item=target.work_item.path if target.work_item else None,
-            timestamp=timestamp,
+            started_at=started_at,
+            start_source=start_source,
+            finished_at=finished_at,
             final_state=final_state,
             summary=closeout_summary,
             source_of_truth=target.source_of_truth,
@@ -787,7 +867,9 @@ def close_thread(
             mode=mode,
             work_level=resolved_work_level,
             final_state=final_state,
-            timestamp=timestamp,
+            started_at=started_at,
+            start_source=start_source,
+            finished_at=finished_at,
             summary=closeout_summary,
             source_of_truth=target.source_of_truth,
             receipts=receipt_paths,

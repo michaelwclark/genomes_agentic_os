@@ -85,6 +85,10 @@ Run installed OS health checks. Optionally create missing managed files.
 | `--fix-missing` | No | Create missing managed files without overwriting existing ones |
 
 Reads: OS root. Writes: missing managed files (when `--fix-missing`).
+The optional [assignment commands](../assignment-doctor.md) use the selected
+root's work registry. Run `agentic-os doctor --root ROOT assignment --help`
+for registration, steering, observations, verification, review, history and
+private recovery guidance.
 
 ```bash
 agentic-os doctor --root /tmp/aos-ref

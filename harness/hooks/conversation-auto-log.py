@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 
 
@@ -391,15 +393,12 @@ def route_log_dir(
             return work_item_log_destination(work_item)
         return linked_project / "logs" / "conversations", linked_project.name
 
-    session = payload_value(payload, "session_id", "sessionId") or "conversation"
-    return root / "harness" / "logs" / "conversations", slugify(session)
+    return root / "harness" / "logs" / "conversations", "conversation"
 
 
-def iter_jsonl(path: Path) -> list[Any]:
+def iter_jsonl(content: str) -> list[Any]:
     items: list[Any] = []
-    if not path.is_file():
-        return items
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in content.splitlines():
         if not line.strip():
             continue
         try:
@@ -423,14 +422,35 @@ def contains_tool_marker(value: Any) -> bool:
     return False
 
 
-def extract_tool_items(transcript: Path) -> list[Any]:
-    return [item for item in iter_jsonl(transcript) if contains_tool_marker(item)]
+def session_key(session: str) -> str:
+    return hashlib.sha256(session.encode("utf-8")).hexdigest()[:20]
+
+
+def session_stem(base: str, payload: dict[str, Any], source: Path | None) -> str:
+    """Keep retries stable, distinct attempts separate and untrusted IDs out of paths."""
+    session = payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id") or payload.get("threadId")
+    attempt = payload.get("attempt_id") or payload.get("attemptId") or payload.get("attempt")
+    # A Stop without a readable transcript must not replace previously captured evidence.
+    identity = str(source) if source else "missing"
+    if not session and not source:
+        identity = json.dumps(payload, sort_keys=True)
+    stream = session_key(json.dumps([identity, attempt]))
+    return f"{base[:190]}_s-{session_key(str(session or ''))}-{stream}"
+
+
+def atomic_text(path: Path, text: str) -> None:
+    """Publish a complete file even if another Stop is retrying the same session."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def write_jsonl(path: Path, items: list[Any]) -> None:
-    with path.open("w", encoding="utf-8") as handle:
-        for item in items:
-            handle.write(redacted(json.dumps(item, sort_keys=True)) + "\n")
+    atomic_text(path, "".join(redacted(json.dumps(item, sort_keys=True)) + "\n" for item in items))
 
 
 def write_tool_markdown(path: Path, items: list[Any], transcript: Path | None) -> None:
@@ -449,7 +469,7 @@ def write_tool_markdown(path: Path, items: list[Any], transcript: Path | None) -
         if len(summary) > 180:
             summary = summary[:177] + "..."
         lines.append(f"| {index} | `{summary}` |")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    atomic_text(path, "\n".join(lines) + "\n")
 
 
 def main() -> int:
@@ -460,21 +480,25 @@ def main() -> int:
         root = agentic_root(cwd)
         transcript_value = payload_value(payload, "transcript_path", "transcriptPath")
         transcript = Path(transcript_value).expanduser() if transcript_value else None
+        if transcript and not transcript.is_absolute():
+            transcript = (cwd / transcript).resolve()
         log_dir, slug = route_log_dir(root, cwd, payload, transcript)
         log_dir.mkdir(parents=True, exist_ok=True)
 
-        date_slug = conversation_artifact_stem(root, slug)
+        # This installed standalone hook must also work without the Python package.
+        # Keep session_stem in sync with conversation_logging via the parity test.
+        content = transcript.read_text(encoding="utf-8", errors="replace") if transcript and transcript.is_file() else ""
+        date_slug = session_stem(conversation_artifact_stem(root, slug), payload, transcript if content else None)
         raw_target = log_dir / f"{date_slug}.jsonl"
         tool_jsonl = log_dir / f"{date_slug}_tool_calls.jsonl"
         tool_md = log_dir / f"{date_slug}_tool_calls.md"
 
         tool_items: list[Any] = []
-        if transcript and transcript.is_file():
-            redacted_content = redacted(transcript.read_text(encoding="utf-8", errors="replace"))
-            raw_target.write_text(redacted_content, encoding="utf-8")
-            tool_items = extract_tool_items(transcript)
+        if content:
+            atomic_text(raw_target, redacted(content))
+            tool_items = [item for item in iter_jsonl(content) if contains_tool_marker(item)]
         else:
-            raw_target.write_text(redacted(json.dumps({"payload": payload}, sort_keys=True)) + "\n", encoding="utf-8")
+            atomic_text(raw_target, redacted(json.dumps({"payload": payload}, sort_keys=True)) + "\n")
 
         write_jsonl(tool_jsonl, tool_items)
         write_tool_markdown(tool_md, tool_items, transcript)
