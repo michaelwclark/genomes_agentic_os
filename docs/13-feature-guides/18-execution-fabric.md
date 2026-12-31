@@ -575,6 +575,9 @@ clears their leases, and writes a terminal receipt. It never deletes history.
 
 ## Admission and recovery
 
+For opted-in, replay-safe Auto-Dev steps on the remote ledger, see
+[Checkpoint and resume a worker assignment](18a-auto-dev-handoff.md).
+
 The SQLite substrate uses WAL mode and `BEGIN IMMEDIATE` transactions. A claim
 must satisfy all of these limits before it changes a task from `queued` to
 `running`:

@@ -3,6 +3,7 @@ import type {
   Assignment,
   DeliveryReconciliation,
   DeliveryReconciliationReceipt,
+  AttemptCheckpoint,
   AttemptCompletion,
   ClaimRequest,
   ReconcileReceipt,
@@ -77,6 +78,11 @@ export class ExecutionFabric {
         effective.admission.reserved_interactive_slots,
       maxInteractiveRunning:
         effective.admission.max_interactive_running,
+      allowedHosts: Object.fromEntries(
+        effective.task_routes
+          .filter((route) => route.execution.allowed_host_ids)
+          .map((route) => [route.task_type, route.execution.allowed_host_ids!]),
+      ),
       namespaceLimits: effective.admission.namespace_limits,
       hostLimits: effective.admission.host_limits,
       namespaceWeights: effective.scheduling.namespace_weights,
@@ -115,6 +121,14 @@ export class ExecutionFabric {
       configFingerprint: this.policy.snapshot().appliedFingerprint,
       pool,
     });
+  }
+
+  async checkpoint(attemptId: string, input: AttemptCheckpoint) {
+    this.assertMutation();
+    const task = await this.ledger.getTask(await this.ledger.taskIdForAttempt(attemptId));
+    if (!task) throw new Error("attempt task not found");
+    this.leadership?.assertTaskMutation(task.taskType);
+    return this.ledger.checkpoint(attemptId, input);
   }
 
   async complete(

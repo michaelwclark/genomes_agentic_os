@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type pg from "pg";
+import { handoffCapability } from "./contracts.js";
 import type {
   Assignment,
+  AttemptCheckpoint,
+  HandoffCheckpoint,
   AttemptCompletion,
   AttemptFailure,
   ClaimRequest,
@@ -137,6 +140,7 @@ export type ClaimConstraints = WorkerConstraints & {
   maxInteractiveRunning: number;
   namespaceLimits: Record<string, number>;
   hostLimits: Record<string, number>;
+  allowedHosts: Record<string, string[]>;
   namespaceWeights: Record<string, number>;
   priorityAgingIntervalSeconds: number;
   priorityAgingBoost: number;
@@ -197,6 +201,7 @@ export interface LedgerPort {
   ): Promise<WorkerRegistrationReceipt>;
   heartbeat(workerId: string, input: WorkerHeartbeat): Promise<WorkerRegistrationReceipt>;
   claim(input: ClaimRequest, constraints: ClaimConstraints): Promise<Assignment | null>;
+  checkpoint(attemptId: string, input: AttemptCheckpoint): Promise<HandoffCheckpoint>;
   complete(attemptId: string, input: AttemptCompletion): Promise<TaskRecord>;
   fail(attemptId: string, input: AttemptFailure): Promise<TaskRecord>;
   claimEffects(input: EffectClaim, leaseSeconds: number): Promise<EffectAssignment[]>;
@@ -660,6 +665,9 @@ export class PostgresLedger implements LedgerPort {
          WHERE t.status = 'queued' AND t.available_at <= now()
            AND t.queue_name = ANY($1::text[])
            AND t.required_capabilities <@ $2::jsonb
+           AND (NOT ($8::jsonb ? t.task_type) OR ($8::jsonb -> t.task_type) ? $9::text)
+           AND (t.handoff_checkpoint IS NULL
+                OR t.handoff_checkpoint ->> 'effectState' = 'outbox_only')
            AND (
              NOT ($3::jsonb ? t.namespace)
              OR (
@@ -696,6 +704,8 @@ export class PostgresLedger implements LedgerPort {
           constraints.priorityAgingIntervalSeconds,
           constraints.priorityAgingBoost,
           constraints.priorityAgingMaxBoost,
+          JSON.stringify(constraints.allowedHosts),
+          hostId,
         ],
       );
       if (!task.rowCount) return null;
@@ -795,6 +805,9 @@ export class PostgresLedger implements LedgerPort {
       return {
         attemptId,
         attemptRecoveryToken,
+        ...(taskRow.handoff_checkpoint
+          ? { checkpoint: taskRow.handoff_checkpoint as HandoffCheckpoint }
+          : {}),
         task: taskFromRow({ ...taskRow, status: "running", attempt_count: attemptNumber }),
         leaseToken,
         leaseExpiresAt: iso(
@@ -816,38 +829,113 @@ export class PostgresLedger implements LedgerPort {
     return this.finishAttempt(attemptId, input, false);
   }
 
+  private async activeAttempt(
+    client: pg.PoolClient,
+    attemptId: string,
+    input: AttemptCompletion | AttemptFailure | AttemptCheckpoint,
+  ): Promise<Record<string, unknown>> {
+    // Keep the authority and session stable through commit. Evaluate expiry
+    // after the locks are held, independent of the worker and API host clocks.
+    await client.query("SELECT singleton FROM fabric_state WHERE singleton FOR SHARE");
+    const attempt = await client.query(
+      `SELECT a.*, t.max_attempts, t.retry_backoff_seconds, t.attempt_count,
+         t.status AS task_status, t.payload, t.handoff_checkpoint,
+         t.required_capabilities, s.current_epoch, w.current_session_id,
+         w.lease_expires_at AS worker_expires_at
+       FROM fabric_attempts a
+       JOIN fabric_tasks t ON t.id = a.task_id
+       JOIN fabric_workers w ON w.worker_id = a.worker_id
+       CROSS JOIN fabric_state s
+       WHERE a.id = $1 AND s.singleton = true
+       FOR UPDATE OF a, t`,
+      [attemptId],
+    );
+    if (!attempt.rowCount) throw new NotFoundError("attempt not found");
+    const row = attempt.rows[0] as Record<string, unknown>;
+    const clock = await client.query<{ now: Date }>("SELECT clock_timestamp() AS now");
+    const now = clock.rows[0]!.now.getTime();
+    if (
+      row.status !== "running" ||
+      row.task_status !== "running" ||
+      row.attempt_count !== row.attempt_number ||
+      row.worker_id !== input.workerId ||
+      row.lease_token !== input.leaseToken ||
+      Number(row.fabric_epoch) !== input.fabricEpoch ||
+      Number(row.current_epoch) !== input.fabricEpoch ||
+      new Date(row.lease_expires_at as string).getTime() <= now ||
+      ((row.required_capabilities as string[]).includes(handoffCapability) &&
+        (!row.worker_session_id || row.worker_session_id !== row.current_session_id ||
+         new Date(row.worker_expires_at as string).getTime() <= now))
+    ) {
+      throw new FencedError("attempt is stale, expired, or fenced");
+    }
+    if (this.hostId) await this.assertDatabaseLeadership(client);
+    return row;
+  }
+
+  async checkpoint(attemptId: string, input: AttemptCheckpoint): Promise<HandoffCheckpoint> {
+    return this.transaction(async (client) => {
+      const row = await this.activeAttempt(client, attemptId, input);
+      const taskId = String(row.task_id);
+      if (!(row.required_capabilities as string[]).includes(handoffCapability) ||
+          (row.payload as Record<string, unknown>).work_item_id !== input.checkpoint.workId) {
+        throw new ConflictError("checkpoint does not match an opted-in work item");
+      }
+      const prior = row.handoff_checkpoint as HandoffCheckpoint | null;
+      const next: HandoffCheckpoint = { ...input.checkpoint, attemptId, fabricEpoch: input.fabricEpoch };
+      if (prior && canonicalJson(prior) === canonicalJson(next)) return prior;
+      if (prior && (prior.planDigest !== next.planDigest || prior.commit !== next.commit)) {
+        throw new ConflictError("checkpoint source or plan changed");
+      }
+      if (next.version !== (prior?.version ?? 0) + 1 || prior?.effectState === "uncertain") {
+        throw new ConflictError("checkpoint version conflict or unresolved effect");
+      }
+      if (Number(row.attempt_number) > 1 && prior?.attemptId !== attemptId) {
+        // The outbox is written only at successful completion. Any existing
+        // row on a reclaimed task (including a delivered receipt after restore)
+        // contradicts a clean retry. Preserve it and require reconciliation.
+        const evidence = await client.query(
+          "SELECT 1 FROM fabric_effect_outbox WHERE task_id=$1 LIMIT 1", [taskId],
+        );
+        if (evidence.rowCount) next.effectState = "uncertain";
+      }
+      await client.query(
+        "UPDATE fabric_tasks SET handoff_checkpoint=$2::jsonb, updated_at=now() WHERE id=$1",
+        [taskId, JSON.stringify(next)],
+      );
+      await this.event(client, "task", taskId, "task.checkpoint", next, input.fabricEpoch);
+      if (next.effectState === "uncertain") {
+        await this.failLocked(client, row, attemptId, {
+          workerId: input.workerId,
+          leaseToken: input.leaseToken,
+          fabricEpoch: input.fabricEpoch,
+          errorCode: "effect_reconciliation_required",
+          errorSummary: "Uncertain external outcome. Reconcile provider receipts before retry.",
+          retryable: false,
+        });
+      }
+      return next;
+    });
+  }
+
   private async finishAttempt(
     attemptId: string,
     input: AttemptCompletion | AttemptFailure,
     succeeded: boolean,
   ): Promise<TaskRecord> {
     return this.transaction(async (client) => {
-      const attempt = await client.query(
-        `SELECT a.*, t.max_attempts, t.retry_backoff_seconds,
-           t.status AS task_status, s.current_epoch
-         FROM fabric_attempts a
-         JOIN fabric_tasks t ON t.id = a.task_id
-         CROSS JOIN fabric_state s
-         WHERE a.id = $1 AND s.singleton = true
-         FOR UPDATE OF a, t`,
-        [attemptId],
-      );
-      if (!attempt.rowCount) throw new NotFoundError("attempt not found");
-      const row = attempt.rows[0] as Record<string, unknown>;
-      if (
-        row.status !== "running" ||
-        row.worker_id !== input.workerId ||
-        row.lease_token !== input.leaseToken ||
-        Number(row.fabric_epoch) !== input.fabricEpoch ||
-        Number(row.current_epoch) !== input.fabricEpoch ||
-        new Date(row.lease_expires_at as string).getTime() <= Date.now()
-      ) {
-        throw new FencedError("attempt completion is stale, expired, or fenced");
-      }
+      const row = await this.activeAttempt(client, attemptId, input);
       const taskId = String(row.task_id);
       const runId = String(row.run_id);
       if (succeeded) {
         const completion = input as AttemptCompletion;
+        if ((row.required_capabilities as string[]).includes(handoffCapability)) {
+          const saved = row.handoff_checkpoint as HandoffCheckpoint | null;
+          if (!saved || saved.effectState !== "outbox_only" ||
+              saved.attemptId !== attemptId || saved.version !== completion.result.checkpointVersion) {
+            throw new ConflictError("completion must acknowledge the active attempt checkpoint");
+          }
+        }
         await client.query(
           `UPDATE fabric_attempts SET status='succeeded',finished_at=now(),
              result=$2::jsonb WHERE id=$1`,
@@ -886,45 +974,55 @@ export class PostgresLedger implements LedgerPort {
         await this.event(client, "task", taskId, "task.succeeded", { attemptId }, input.fabricEpoch);
         return taskFromRow(task.rows[0] as Record<string, unknown>);
       }
-      const failure = input as AttemptFailure;
-      await client.query(
-        `UPDATE fabric_attempts SET status='failed',finished_at=now(),
-           error_code=$2,error_summary=$3 WHERE id=$1`,
-        [attemptId, failure.errorCode, failure.errorSummary],
-      );
-      await client.query(
-        "UPDATE fabric_runs SET status='failed',finished_at=now() WHERE id=$1",
-        [runId],
-      );
-      const retry =
-        failure.retryable && Number(row.attempt_number) < Number(row.max_attempts);
-      const nextStatus = retry ? "queued" : "dead_lettered";
-      const task = await client.query(
-        `UPDATE fabric_tasks SET status=$2,
-           available_at=CASE WHEN $2='queued'
-             THEN now()+($5*interval '1 second') ELSE available_at END,
-           delivery_published_at=NULL,last_error_code=$3,last_error_summary=$4,
-           completed_at=CASE WHEN $2='dead_lettered' THEN now() ELSE NULL END,
-           updated_at=now()
-         WHERE id=$1 RETURNING *`,
-        [
-          taskId,
-          nextStatus,
-          failure.errorCode,
-          failure.errorSummary,
-          Number(row.retry_backoff_seconds),
-        ],
-      );
-      await this.event(
-        client,
-        "task",
-        taskId,
-        retry ? "task.retry_scheduled" : "task.dead_lettered",
-        { attemptId, errorCode: failure.errorCode },
-        input.fabricEpoch,
-      );
-      return taskFromRow(task.rows[0] as Record<string, unknown>);
+      return this.failLocked(client, row, attemptId, input as AttemptFailure);
     });
+  }
+
+  private async failLocked(
+    client: pg.PoolClient,
+    row: Record<string, unknown>,
+    attemptId: string,
+    failure: AttemptFailure,
+  ): Promise<TaskRecord> {
+    const taskId = String(row.task_id);
+    const runId = String(row.run_id);
+    await client.query(
+      `UPDATE fabric_attempts SET status='failed',finished_at=now(),
+         error_code=$2,error_summary=$3 WHERE id=$1`,
+      [attemptId, failure.errorCode, failure.errorSummary],
+    );
+    await client.query(
+      "UPDATE fabric_runs SET status='failed',finished_at=now() WHERE id=$1",
+      [runId],
+    );
+    const retry =
+      failure.retryable && Number(row.attempt_number) < Number(row.max_attempts);
+    const nextStatus = retry ? "queued" : "dead_lettered";
+    const task = await client.query(
+      `UPDATE fabric_tasks SET status=$2,
+         available_at=CASE WHEN $2='queued'
+           THEN now()+($5*interval '1 second') ELSE available_at END,
+         delivery_published_at=NULL,last_error_code=$3,last_error_summary=$4,
+         completed_at=CASE WHEN $2='dead_lettered' THEN now() ELSE NULL END,
+         updated_at=now()
+       WHERE id=$1 RETURNING *`,
+      [
+        taskId,
+        nextStatus,
+        failure.errorCode,
+        failure.errorSummary,
+        Number(row.retry_backoff_seconds),
+      ],
+    );
+    await this.event(
+      client,
+      "task",
+      taskId,
+      retry ? "task.retry_scheduled" : "task.dead_lettered",
+      { attemptId, errorCode: failure.errorCode },
+      failure.fabricEpoch,
+    );
+    return taskFromRow(task.rows[0] as Record<string, unknown>);
   }
 
   async claimEffects(

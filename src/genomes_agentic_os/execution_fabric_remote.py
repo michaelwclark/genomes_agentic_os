@@ -39,6 +39,7 @@ from .lifecycle import redact_text
 from .scaffold import expand_path
 
 
+HANDOFF_CAPABILITY = "autodev.checkpoint.v1"
 REMOTE_SNAPSHOT_SCHEMA = "agentic-os-runtime-snapshot/v1"
 DEFAULT_TRANSPORT = {
     "mode": "local",
@@ -104,6 +105,10 @@ def _is_transient_leadership_api_error(exc: ExecutionFabricApiError) -> bool:
     """
 
     return (exc.status, exc.code) in _TRANSIENT_LEADERSHIP_API_ERRORS
+
+
+class AttemptQuarantined(ExecutionFabricRemoteError):
+    """The ledger has already dead-lettered this attempt at checkpoint time."""
 
 
 class TaskExecutionError(ExecutionFabricRemoteError):
@@ -845,6 +850,28 @@ class ExecutionFabricClient:
                 (wait_ms or 0) / 1000 + 5,
             ),
             bearer_token=registration_token,
+        )
+
+    def checkpoint_attempt(
+        self,
+        attempt_id: str,
+        *,
+        worker_id: str,
+        lease_token: str,
+        fabric_epoch: int,
+        checkpoint: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist one closed progress cursor under the active attempt lease."""
+        return self._request(
+            "POST",
+            f"/api/v1/attempts/{attempt_id}/checkpoint",
+            {
+                "workerId": worker_id,
+                "leaseToken": lease_token,
+                "fabricEpoch": fabric_epoch,
+                "checkpoint": dict(checkpoint),
+            },
+            bearer_token=lease_token,
         )
 
     def complete_attempt(
@@ -3137,6 +3164,12 @@ register_domain_worker("los_fullsail_updater", _los_fullsail_updater_worker)
 
 def execute_assignment(root: str | Path, assignment: Mapping[str, Any]) -> dict[str, Any]:
     """Execute one assignment through the existing governed local dispatcher."""
+    if HANDOFF_CAPABILITY in (assignment.get("task") or {}).get("requiredCapabilities", ()):
+        raise TaskExecutionError(
+            "handoff_executor_required",
+            "Checkpoint-capable work requires an approved local stage adapter",
+            retryable=False,
+        )
     from . import runtime_ops
 
     os_root = expand_path(root)
@@ -3273,6 +3306,8 @@ class RemoteFabricWorker:
         if not self.queues:
             raise ValueError("worker host is not eligible for any requested queue")
         self.capabilities = list(dict.fromkeys(capabilities or []))
+        if HANDOFF_CAPABILITY in self.capabilities and executor is execute_assignment:
+            raise ValueError("Checkpoint capability requires an approved handoff executor")
         self.max_concurrency = max_concurrency
         self.heartbeat_seconds = max(1, heartbeat_seconds)
         self.spool_drain_seconds = max(5, spool_drain_seconds)
@@ -3419,6 +3454,9 @@ class RemoteFabricWorker:
                         active[future] = assignment
                         time.sleep(min(float(self.heartbeat_seconds), 5.0))
                         continue
+                    except AttemptQuarantined:
+                        # The confirmed quarantine receipt is already terminal.
+                        failed += 1
                     except TaskExecutionError as exc:
                         if exc.receipt_path and Path(exc.receipt_path).is_file():
                             _publish_or_spool(

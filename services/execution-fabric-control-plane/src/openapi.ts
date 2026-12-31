@@ -123,6 +123,16 @@ export const openApiDocument = {
         responses: { "200": { description: "Assignment" }, "204": { description: "No work" } },
       },
     },
+    "/attempts/{attemptId}/checkpoint": {
+      post: {
+        operationId: "checkpointAttempt",
+        summary: "Save a fenced Auto-Dev progress cursor and quarantine uncertain effects",
+        responses: {
+          "200": { description: "Durable checkpoint with attempt and epoch" },
+          "409": { description: "Stale lease, identity or version conflict" },
+        },
+      },
+    },
     "/attempts/{attemptId}/complete": {
       post: {
         operationId: "completeAttempt",

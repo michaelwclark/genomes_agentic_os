@@ -110,6 +110,7 @@ function fixture() {
     registerWorker: vi.fn(),
     heartbeat: vi.fn(),
     claim: vi.fn().mockResolvedValue(null),
+    checkpoint: vi.fn(),
     complete: vi.fn(),
     fail: vi.fn(),
     reconcileExpired: vi
@@ -322,6 +323,30 @@ describe("HTTP contract", () => {
         "application/json"
       ].schema.properties,
     ).toHaveProperty("operatorOverride");
+    await server.close();
+  });
+
+  it("binds the progress cursor to the attempt bearer and rejects open payloads", async () => {
+    const { server, ledger, leadership } = fixture();
+    const attemptId = randomUUID();
+    const leaseToken = randomUUID();
+    const checkpoint = {
+      version: 1, workId: "AGE-290", commit: "a".repeat(40),
+      stage: "implementation", planDigest: "c".repeat(64), effectState: "outbox_only",
+    };
+    const payload = { workerId: "worker-a", leaseToken, fabricEpoch: 1, checkpoint };
+    const receipt = { ...checkpoint, attemptId, fabricEpoch: 1 };
+    ledger.checkpoint.mockResolvedValue(receipt);
+    const post = (token: string, body: object) => server.inject({
+      method: "POST", url: `/api/v1/attempts/${attemptId}/checkpoint`,
+      headers: { authorization: `Bearer ${token}` }, payload: body,
+    });
+    expect((await post(randomUUID(), payload)).statusCode).toBe(409);
+    expect((await post(leaseToken, { ...payload, checkpoint: { ...checkpoint, path: "x" } })).statusCode).toBe(400);
+    expect(ledger.checkpoint).not.toHaveBeenCalled();
+    expect((await post(leaseToken, payload)).json()).toEqual(receipt);
+    expect(ledger.checkpoint).toHaveBeenCalledWith(attemptId, payload);
+    expect(leadership.assertTaskMutation).toHaveBeenCalledWith("example.run");
     await server.close();
   });
 
@@ -571,6 +596,11 @@ describe("HTTP contract", () => {
       {
         method: "POST" as const,
         url: "/api/v1/assignments/claim",
+        scope: "session",
+      },
+      {
+        method: "POST" as const,
+        url: `/api/v1/attempts/${attemptId}/checkpoint`,
         scope: "session",
       },
       {

@@ -11,6 +11,7 @@ import {
 } from "../src/ledger.js";
 import { PostgresReliabilityStore } from "../src/reliability.js";
 import { createTestPolicy } from "./policy-fixture.js";
+import { exerciseHandoff } from "./handoff-scenario.js";
 
 const enabled = process.env.FABRIC_INTEGRATION_TESTS === "1";
 const databaseUrl = process.env.FABRIC_TEST_DATABASE_URL;
@@ -60,6 +61,10 @@ describe.skipIf(!enabled)("PostgreSQL + Valkey integration", () => {
        WHERE singleton=true`,
     );
     await fabric.ready();
+  });
+
+  it("continues one checkpoint across expiry and quarantines uncertain outcomes", async () => {
+    await exerciseHandoff(pool, delivery);
   });
 
   it("admits idempotently, claims, fences, completes, and stages one effect", async () => {
@@ -1368,6 +1373,7 @@ describe.skipIf(!enabled)("PostgreSQL + Valkey integration", () => {
         maxInteractiveRunning: 2,
         namespaceLimits: {},
         hostLimits: {},
+        allowedHosts: {},
         namespaceWeights: {},
         priorityAgingIntervalSeconds: 300,
         priorityAgingBoost: 1,

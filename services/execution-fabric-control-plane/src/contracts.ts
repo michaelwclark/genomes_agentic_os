@@ -52,6 +52,30 @@ export const claimSchema = z.object({
   waitMs: z.number().int().min(0).max(30000).optional(),
 });
 
+// Closed progress cursor: no checkout paths, shell fragments, raw receipts or tokens.
+export const handoffCapability = "autodev.checkpoint.v1";
+export const checkpointSchema = z.object({
+  version: z.number().int().positive().safe(),
+  workId: identifier,
+  commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  stage: identifier,
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  effectState: z.enum(["outbox_only", "uncertain"]),
+}).strict();
+
+export const attemptCheckpointSchema = z.object({
+  workerId: identifier,
+  leaseToken: z.string().uuid(),
+  fabricEpoch: z.number().int().nonnegative(),
+  checkpoint: checkpointSchema,
+}).strict();
+
+export type AttemptCheckpoint = z.infer<typeof attemptCheckpointSchema>;
+export type HandoffCheckpoint = z.infer<typeof checkpointSchema> & {
+  attemptId: string;
+  fabricEpoch: number;
+};
+
 export const attemptCompletionSchema = z.object({
   workerId: identifier,
   leaseToken: z.string().uuid(),
@@ -287,6 +311,7 @@ export type TaskRecord = {
 };
 
 export type Assignment = {
+  checkpoint?: HandoffCheckpoint;
   attemptId: string;
   attemptRecoveryToken: string;
   task: TaskRecord;

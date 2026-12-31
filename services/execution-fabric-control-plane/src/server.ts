@@ -7,6 +7,7 @@ import {
   artifactRecoveryFinalizeSchema,
   artifactRecoveryUploadSchema,
   artifactUploadSchema,
+  attemptCheckpointSchema,
   attemptCompletionSchema,
   attemptFailureSchema,
   claimSchema,
@@ -234,7 +235,7 @@ export function buildServer(
     const sessionBound =
       /^\/api\/v1\/workers\/[^/]+\/heartbeat$/.test(path) ||
       path === "/api/v1/assignments/claim" ||
-      /^\/api\/v1\/attempts\/[^/]+\/(complete|fail)$/.test(path) ||
+      /^\/api\/v1\/attempts\/[^/]+\/(checkpoint|complete|fail)$/.test(path) ||
       path === "/api/v1/artifacts/uploads" ||
       path === "/api/v1/artifacts/recovery-uploads" ||
       /^\/api\/v1\/artifacts\/[^/]+\/finalize$/.test(path) ||
@@ -496,6 +497,12 @@ export function buildServer(
     if (!assignment) return reply.status(204).send();
     metrics.assignments.inc();
     return assignment;
+  });
+  server.post("/api/v1/attempts/:attemptId/checkpoint", async (request) => {
+    const { attemptId } = attemptParam.parse(request.params);
+    const input = attemptCheckpointSchema.parse(request.body);
+    requireSessionBearer(request.headers.authorization, input.leaseToken);
+    return fabric.checkpoint(attemptId, input);
   });
   server.post("/api/v1/attempts/:attemptId/complete", async (request) => {
     fabric.assertMutation();
