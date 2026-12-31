@@ -27,6 +27,12 @@ _TABLES = (
     """CREATE TABLE IF NOT EXISTS assignment_reports (
         assignment_id TEXT, revision INTEGER, observation_id TEXT, body TEXT NOT NULL,
         UNIQUE(assignment_id, revision, observation_id))""",
+    """CREATE TABLE IF NOT EXISTS assignment_progress_refs (
+        assignment_id TEXT, revision INTEGER, kind TEXT, ref TEXT,
+        PRIMARY KEY(assignment_id, revision, kind, ref)) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS assignment_review_state (
+        assignment_id TEXT, revision INTEGER, escalated INTEGER NOT NULL, progress_at TEXT,
+        PRIMARY KEY(assignment_id, revision)) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS assignment_verifications (
         assignment_id TEXT, revision INTEGER, observation_id TEXT, criterion TEXT, receipt TEXT,
         PRIMARY KEY(assignment_id, revision, observation_id, criterion))""",
@@ -110,8 +116,72 @@ def revision_start(conn: sqlite3.Connection, key: Key) -> str:
     return row[0]
 
 
+def _refs(report: Record) -> set[tuple[str, str]]:
+    """A relabelled reference does not imply new work."""
+    refs = {("evidence", ref.strip()) for ref in report.get("evidence", {}).values()}
+    if report.get("checkpoint"):
+        refs.add(("checkpoint", report["checkpoint"].strip()))
+    return refs
+
+
+def _remember_refs(conn: sqlite3.Connection, key: Key, refs: set[tuple[str, str]]) -> bool:
+    if not refs:
+        return False
+    inserted = conn.executemany(
+        "INSERT OR IGNORE INTO assignment_progress_refs VALUES (?, ?, ?, ?)",
+        [(*key, kind, ref) for kind, ref in refs],
+    )
+    return inserted.rowcount > 0
+
+
+def _progress_clock(conn: sqlite3.Connection, key: Key, *, seed: bool = False) -> str | None:
+    """Reconstruct old histories once on a write. Read-only review never migrates."""
+    if _present(conn, "assignment_review_state"):
+        current = conn.execute(
+            "SELECT progress_at FROM assignment_review_state WHERE assignment_id=? AND revision=?", key,
+        ).fetchone()
+        if current:
+            return current[0]
+    seen: set[tuple[str, str]] = set()
+    progress_at = eligible_since = None
+    consecutive = 0
+    for row in conn.execute(
+        "SELECT body FROM assignment_reports WHERE assignment_id=? AND revision=? ORDER BY rowid", key,
+    ):
+        report = json.loads(row[0])
+        refs = _refs(report)
+        if refs - seen:
+            seen.update(refs)
+            progress_at = report["observed_at"]
+            consecutive = 0
+        consecutive = consecutive + 1 if report.get("failure") else 0
+        if consecutive < 2:
+            eligible_since = None
+        elif consecutive == 2:
+            eligible_since = _utc(report["observed_at"])
+    if not seed:
+        return progress_at
+    # Legacy decisions have no observation ID. A referral before the second
+    # failure cannot cover this streak. Preserve a possible prior referral
+    # within the window rather than delivering it again.
+    escalated = False
+    if eligible_since is not None:
+        for stamp, body in conn.execute(
+            "SELECT evaluated_at, body FROM assignment_decisions WHERE assignment_id=? AND revision=? "
+            "ORDER BY rowid DESC", key,
+        ):
+            if _utc(stamp) < eligible_since:
+                break
+            if json.loads(body)["status"] == "repeated_failure":
+                escalated = True
+                break
+    _remember_refs(conn, key, seen)
+    conn.execute("INSERT INTO assignment_review_state VALUES (?, ?, ?, ?)", (*key, int(escalated), progress_at))
+    return progress_at
+
+
 def observe(conn: sqlite3.Connection, data: Record, *, now: str) -> Record:
-    """Accept an idempotent full snapshot. Only changed evidence or checkpoint advances progress."""
+    """Accept an idempotent full snapshot. Only first-seen references advance progress."""
     if data.keys() - _FIELDS or any(type(data[k]) is not bool for k in _FLAGS & data.keys()):
         raise ValueError("unexpected observation fields")
     for k in (_TEXT & data.keys()) | {"observation_id", "step", "next_action"} | ({"worker_id"} & data.keys()):
@@ -149,10 +219,14 @@ def observe(conn: sqlite3.Connection, data: Record, *, now: str) -> Record:
         last = reports[-1] if reports else {}
         if last and stamp <= _utc(last["observed_at"]):
             raise ValueError("out-of-order observation")
-        progress = (data.get("checkpoint") and data["checkpoint"] != last.get("checkpoint")) or any(
-            ref != last.get("evidence", {}).get(k) for k, ref in evidence.items()
-        )
-        progress_at = data["observed_at"] if progress else last.get("progress_at", intent["started_at"])
+        previous_progress = _progress_clock(conn, key, seed=True)
+        progress = _remember_refs(conn, key, _refs(data))
+        progress_at = data["observed_at"] if progress else previous_progress or intent["started_at"]
+        if progress or not data.get("failure"):
+            conn.execute(
+                "UPDATE assignment_review_state SET escalated=0, progress_at=? WHERE assignment_id=? AND revision=?",
+                (progress_at, *key),
+            )
         conn.execute("INSERT INTO assignment_reports VALUES (?, ?, ?, ?)",
                      (*key, data["observation_id"], json.dumps({**data, "progress_at": progress_at})))
     return {"accepted": True, "progress_at": progress_at}
@@ -191,6 +265,7 @@ def assess(conn: sqlite3.Connection, assignment_id: str, *, now: str, stale_seco
     reports = _reports(conn, key)
     latest = reports[-1] if reports else {}
     if reports:
+        latest["progress_at"] = _progress_clock(conn, key) or intent["started_at"]
         latest["verified"] = [row[0] for row in conn.execute(
             "SELECT criterion FROM assignment_verifications WHERE assignment_id=? AND revision=? AND observation_id=?",
             (*key, latest["observation_id"]),
@@ -346,8 +421,18 @@ def _record_if_due(
             "SELECT body FROM assignment_decisions WHERE assignment_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
             key,
         ).fetchone()
+        _progress_clock(conn, key, seed=True)
         decision = assess(conn, assignment_id, now=clock, stale_seconds=stale)
-        if prior and json.loads(prior[0]) == decision:
+        if decision["status"] == "repeated_failure":
+            # One master referral per unresolved streak, even if evidence gaps or
+            # lease visibility change. Assessment still returns the current gaps.
+            claim = conn.execute(
+                "UPDATE assignment_review_state SET escalated=1 WHERE assignment_id=? AND revision=? AND escalated=0",
+                key,
+            )
+            if not claim.rowcount:
+                return None
+        elif prior and json.loads(prior[0]) == decision:
             return None
         conn.execute("INSERT INTO assignment_decisions VALUES (?, ?, ?, ?)", (*key, clock, json.dumps(decision)))
         return decision

@@ -351,3 +351,162 @@ def test_between_intervals_no_writer_opens(desktop, tmp_path, monkeypatch):
     monkeypatch.setattr(db, "connect", lambda *a, **kw: pytest.fail("unexpected write connection"))
     assert doctor.tick(tmp_path, now=FIRST, dry_run=False)["changes"] == []
     assert doctor.tick(tmp_path, now=FIRST)["assignments"] == []
+
+
+@pytest.mark.parametrize("field", ["checkpoint", "evidence"])
+def test_replayed_reference_after_omission_or_alternation_is_not_progress(
+    desktop: sqlite3.Connection, field: str,
+) -> None:
+    """Only previously unseen references may refresh the current revision's progress clock."""
+    progress = []
+    for stamp, ref in [(FIRST, "A"), (SECOND, None), (DUE, "A"), (LATER, "B"), (NEXT, "A"), (STALE, "B")]:
+        report = dict(REPORT, observation_id=stamp, observed_at=stamp)
+        if ref:
+            report[field] = ref if field == "checkpoint" else {"AC1": ref}
+        progress.append(doctor.observe(desktop, report, now=stamp)["progress_at"])
+    assert progress == [FIRST, FIRST, FIRST, LATER, LATER, LATER]
+    assert doctor.assess(desktop, "a", now=STALE, stale_seconds=300)["status"] == "stale"
+
+    intents.revise(desktop, "a", {"objective": "Recheck the evidence"}, coordinator="master",
+                   expected_revision=1, now=STALE)
+    revised = dict(report, revision=2)
+    assert doctor.observe(desktop, revised, now=STALE)["progress_at"] == STALE
+
+
+@pytest.mark.parametrize("initial", [{"checkpoint": "cp1"}, {"evidence": {"AC1": "ref-a"}}])
+def test_replayed_reference_does_not_restart_an_escalation(
+    desktop: sqlite3.Connection, tmp_path: Path, initial: dict,
+) -> None:
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1}')
+    changes = []
+    for stamp, fields in [(FIRST, initial), (SECOND, {}), (DUE, initial), (LATER, {})]:
+        report = dict(REPORT, observation_id=stamp, observed_at=stamp, failure="same_fault", **fields)
+        doctor.observe(desktop, report, now=stamp)
+        changes.extend(doctor.tick(tmp_path, now=stamp, dry_run=False)["changes"])
+    assert [(row["status"], row["audience"]) for row in changes] == [
+        ("incomplete", "worker"), ("repeated_failure", "master"),
+    ]
+    assert [row["evaluated_at"] for row in doctor.history(desktop, "a")] == [FIRST, SECOND]
+
+
+def test_escalation_deduplicates_even_when_verified_evidence_changes(
+    desktop: sqlite3.Connection, tmp_path: Path,
+) -> None:
+    """Live gaps reflect each report, but unchanged repeated failures need one master review."""
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1}')
+    changes = []
+    for stamp, checked in [(FIRST, None), (SECOND, "AC1"), (DUE, "tests"), (LATER, None)]:
+        report = dict(REPORT, observation_id=stamp, observed_at=stamp, failure="same_fault", evidence=PROOF)
+        doctor.observe(desktop, report, now=stamp)
+        if checked:
+            receipt = dict(CHECK, observation_id=stamp, evidence={checked: PROOF[checked]})
+            doctor.verify(desktop, receipt, now=stamp)
+        assert set(doctor.assess(desktop, "a", now=stamp)["missing"]) == set(PROOF) - {checked}
+        changes.extend(doctor.tick(tmp_path, now=stamp, dry_run=False)["changes"])
+    assert [row["status"] for row in changes] == ["incomplete", "repeated_failure"]
+    assert [row["evaluated_at"] for row in doctor.history(desktop, "a")] == [FIRST, SECOND]
+
+
+@pytest.mark.parametrize("field", ["checkpoint", "evidence"])
+def test_fresh_reference_breaks_failure_streak_but_alternation_cannot_repeat_escalation(
+    desktop: sqlite3.Connection, tmp_path: Path, field: str,
+) -> None:
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1}')
+    changes = []
+    for stamp, ref in [(FIRST, "A"), (SECOND, "A"), (DUE, "B"), (LATER, "B"), (NEXT, "A"), (STALE, "B")]:
+        report = dict(REPORT, observation_id=stamp, observed_at=stamp, failure="same_fault")
+        report[field] = ref if field == "checkpoint" else {"AC1": ref}
+        doctor.observe(desktop, report, now=stamp)
+        changes.extend((stamp, row["status"]) for row in doctor.tick(tmp_path, now=stamp, dry_run=False)["changes"])
+    assert changes == [
+        (FIRST, "incomplete"), (SECOND, "repeated_failure"),
+        (DUE, "incomplete"), (LATER, "repeated_failure"),
+    ]
+
+
+def test_upgrade_seeds_seen_references_and_preserves_open_escalation(desktop, tmp_path):
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1}')
+    one = dict(REPORT, failure="fault", checkpoint="one", evidence=PROOF)
+    two = dict(REPORT, failure="fault", observation_id="r2", observed_at=SECOND)
+    doctor.observe(desktop, one, now=FIRST)
+    doctor.observe(desktop, two, now=SECOND)
+    assert doctor.tick(tmp_path, now=SECOND, dry_run=False)["changes"][0]["status"] == "repeated_failure"
+    before = doctor.history(desktop, "a")
+    # Simulate a previous installation which had only reports and decisions.
+    desktop.execute("DROP TABLE assignment_progress_refs")
+    desktop.execute("DROP TABLE assignment_review_state")
+    assert doctor.observe(desktop, two, now=SECOND)["duplicate"]
+    resumed = dict(one, observed_at=DUE, observation_id="r3")
+    assert doctor.observe(desktop, resumed, now=DUE)["progress_at"] == FIRST
+    assert not doctor.tick(tmp_path, now=DUE, dry_run=False)["changes"]
+    assert doctor.history(desktop, "a") == before
+    assert doctor.observe(desktop, dict(resumed, observation_id="r4", checkpoint="two", observed_at=LATER),
+                          now=LATER)["progress_at"] == LATER
+
+
+def test_master_escalation_survives_offline_then_resets_after_a_clear_report(desktop, tmp_path):
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1,"stale_seconds":180}')
+    def submit(stamp, **changes):
+        report = dict(REPORT, observation_id=stamp, observed_at=stamp, **changes)
+        doctor.observe(desktop, report, now=stamp)
+
+    submit(FIRST, failure="fault")
+    submit(SECOND, failure="fault")
+    assert doctor.tick(tmp_path, now=SECOND, dry_run=False)["changes"][0]["status"] == "repeated_failure"
+    assert doctor.tick(tmp_path, now=DUE, dry_run=False)["changes"][0]["status"] == "offline"
+    submit(LATER, failure="fault")
+    assert not doctor.tick(tmp_path, now=LATER, dry_run=False)["changes"]
+    assert doctor.assess(desktop, "a", now=LATER)["status"] == "repeated_failure"
+    submit(NEXT)
+    submit(STALE, failure="new fault")
+    later = "2026-12-30T12:16:00Z"
+    submit(later, failure="new fault")
+    barrier = Barrier(2, timeout=10)
+
+    def supervise():
+        barrier.wait()
+        return doctor.tick(tmp_path, dry_run=False, now=later)["changes"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outputs = [pool.submit(supervise) for _ in range(2)]
+        assert [d["status"] for f in outputs for d in f.result()] == ["repeated_failure"]
+
+
+def test_evidence_relabel_is_not_progress_but_new_references_in_a_mixed_batch_count(desktop):
+    first = dict(REPORT, evidence={"tests": "abc"})
+    doctor.observe(desktop, first, now=FIRST)
+    second = dict(REPORT, evidence={"review": " abc "}, observed_at=SECOND, observation_id="r2")
+    assert doctor.observe(desktop, second, now=SECOND)["progress_at"] == FIRST
+    mixed = dict(REPORT, evidence={"tests": "abc", "review": "new"}, observed_at=DUE, observation_id="r3")
+    assert doctor.observe(desktop, mixed, now=DUE)["progress_at"] == DUE
+    assert doctor.observe(desktop, mixed, now=DUE)["duplicate"]
+
+
+def test_legacy_false_progress_recomputed_before_first_write(desktop, tmp_path):
+    enable(tmp_path, '{"enabled":true,"stale_seconds":180}')
+    for stamp, fields in [(FIRST, {"checkpoint": "one"}), (SECOND, {}), (DUE, {"checkpoint": "one"})]:
+        doctor.observe(desktop, dict(REPORT, observation_id=stamp, observed_at=stamp, **fields), now=stamp)
+    desktop.execute("DROP TABLE assignment_progress_refs")
+    desktop.execute("DROP TABLE assignment_review_state")
+    desktop.execute("UPDATE assignment_reports SET body=json_set(body,'$.progress_at',?) WHERE observation_id=?",
+                    (DUE, DUE))
+    previous = desktop.execute("SELECT body FROM assignment_reports ORDER BY rowid").fetchall()
+    with closing(db.connect_readonly(db.default_db_path(tmp_path))) as reader:
+        assert doctor.assess(reader, "a", now=DUE, stale_seconds=180)["status"] == "stale"
+    assert doctor.tick(tmp_path, dry_run=False, now=DUE)["changes"][0]["status"] == "stale"
+    after = dict(REPORT, observed_at=LATER, observation_id="next")
+    assert doctor.observe(desktop, after, now=LATER)["progress_at"] == FIRST
+    assert desktop.execute("SELECT body FROM assignment_reports ORDER BY rowid LIMIT 3").fetchall() == previous
+
+
+def test_legacy_alert_cannot_cover_a_later_second_failure(desktop, tmp_path):
+    enable(tmp_path, '{"enabled":true,"interval_seconds":1}')
+    for stamp in (FIRST, SECOND):
+        doctor.observe(desktop, dict(REPORT, observation_id=stamp, observed_at=stamp, failure="old"), now=stamp)
+    assert doctor.tick(tmp_path, now=DUE, dry_run=False)["changes"][0]["status"] == "repeated_failure"
+    for stamp, extras in [("2026-12-30T12:03:00Z", {}), ("2026-12-30T12:04:00Z", {"failure": "new"}),
+                          (LATER, {"failure": "new"})]:
+        doctor.observe(desktop, dict(REPORT, observation_id=stamp, observed_at=stamp, **extras), now=LATER)
+    desktop.execute("DROP TABLE assignment_progress_refs")
+    desktop.execute("DROP TABLE assignment_review_state")
+    assert doctor.tick(tmp_path, now=LATER, dry_run=False)["changes"][0]["status"] == "repeated_failure"

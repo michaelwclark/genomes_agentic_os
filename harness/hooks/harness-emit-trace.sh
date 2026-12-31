@@ -67,7 +67,7 @@ if [[ -n "${TRANSCRIPT}" && -f "${TRANSCRIPT}" ]]; then
       printf '%s tool_byte_accounting skipped: no interpreter could import the package\n' \
         "${TS}" >> "${LOG_FILE}" 2>/dev/null || true
     fi
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   disown 2>/dev/null || true
 fi
 
@@ -90,30 +90,76 @@ RPC_BODY="$(jq -n \
     }
   }' 2>/dev/null || true)"
 
+# HTTP success alone says nothing about memory_write. Accept only one matching
+# JSON-RPC reply and an explicit positive tool acknowledgement. Unknown success
+# formats stay ambiguous. Even an acknowledgement does not prove persistence.
+# Neither the response body nor parser diagnostics may enter the hook log.
+classify_reply() {
+  jq -sr '
+    def tool_status:
+      if type != "object" or (has("isError") and (.isError | type) != "boolean") then "malformed"
+      elif .isError == true or .error != null or .ok == false or .success == false then "tool_error"
+      elif (.content | type) != "array"
+        or (has("structuredContent") and (.structuredContent | type) != "object")
+        or any(.content[]; type != "object" or (.type | type) != "string"
+               or (.type == "text" and (.text | type) != "string")) then "malformed"
+      elif .structuredContent.ok == false or .structuredContent.success == false
+        or .structuredContent.error != null then "tool_error"
+      elif (.content | length) == 1 and .content[0].type == "text"
+        and (.content[0].text | test("\\A\\s*ok\\s*\\z"; "i"))
+        and ((has("structuredContent") | not) or .structuredContent == {"ok": true}) then "acknowledged"
+      elif (.content | length) == 0 and .structuredContent == {"ok": true} then "acknowledged"
+      else "ambiguous" end;
+    if length != 1 or (.[0] | type) != "object" then "malformed"
+    else .[0] |
+      if .jsonrpc != "2.0" or (has("error") == has("result")) or (has("id") | not) then "malformed"
+      elif .id != 1 then "ambiguous"
+      elif has("error") then
+        if (.error.code | type) == "number" and (.error.message | type) == "string"
+        then "rpc_error" else "malformed" end
+      else .result | tool_status end
+    end
+  ' "$1" 2>/dev/null || printf '%s' malformed
+}
+
+# Keep session correlation, but never allow metadata to inject status fields.
+log_agent="${AGENT//[^a-zA-Z0-9_.:-]/_}"
+log_session="${SESSION_ID//[^a-zA-Z0-9_.:-]/_}"
 if [[ -n "${RPC_BODY}" ]]; then
   (
-    tmpfile="$(mktemp 2>/dev/null || echo "/tmp/harness-trace-$$")"
-    http_status="$(curl -s -m 60 -o "${tmpfile}" -w "%{http_code}" \
-      -X POST "${MCP_URL}" \
-      -H "Content-Type: application/json" \
-      -d "${RPC_BODY}" 2>/dev/null || echo "0")"
-    resp_len="$(wc -c < "${tmpfile}" 2>/dev/null | tr -d ' ' || echo 0)"
-    rm -f "${tmpfile}" 2>/dev/null || true
+    http_status=000
+    resp_len=0
+    app_status=not_sent
+    if tmpfile="$(mktemp 2>/dev/null)"; then
+      trap 'rm -f -- "${tmpfile}"' EXIT
+      curl_rc=0
+      http_status="$(curl -s -m 60 -o "${tmpfile}" -w "%{http_code}" \
+        -X POST "${MCP_URL}" \
+        -H "Content-Type: application/json" \
+        -d "${RPC_BODY}" 2>/dev/null)" || curl_rc=$?
+      resp_len="$(wc -c < "${tmpfile}" | tr -d ' ')"
+      if (( curl_rc != 0 )); then
+        app_status=transport_error
+      elif [[ "${http_status}" != 2?? ]]; then
+        app_status=http_error
+      elif (( resp_len > 65536 )); then
+        app_status=ambiguous
+      else
+        app_status="$(classify_reply "${tmpfile}")"
+      fi
+    fi
     done_ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-    printf '%s agent=%s session=%s async_status=%s resp_bytes=%s content="%s"\n' \
-      "${done_ts}" "${AGENT}" "${SESSION_ID}" "${http_status}" "${resp_len}" "${CONTENT}" \
+    printf '%s agent=%s session=%s async_status=%s resp_bytes=%s application_status=%s\n' \
+      "${done_ts}" "${log_agent}" "${log_session}" "${http_status:-000}" "${resp_len}" "${app_status}" \
       >> "${LOG_FILE}" 2>/dev/null || true
-  ) &
+  ) </dev/null >/dev/null 2>&1 &
   disown 2>/dev/null || true
-else
-  printf '%s agent=%s session=%s async_status=jq_error resp_bytes=0 content="%s"\n' \
-    "${TS}" "${AGENT}" "${SESSION_ID}" "${CONTENT}" \
+  printf '%s agent=%s session=%s dispatched\n' "${TS}" "${log_agent}" "${log_session}" \
     >> "${LOG_FILE}" 2>/dev/null || true
+else
+  printf '%s agent=%s session=%s async_status=jq_error resp_bytes=0 application_status=not_sent\n' \
+    "${TS}" "${log_agent}" "${log_session}" >> "${LOG_FILE}" 2>/dev/null || true
 fi
-
-printf '%s agent=%s session=%s dispatched content="%s"\n' \
-  "${TS}" "${AGENT}" "${SESSION_ID}" "${CONTENT}" \
-  >> "${LOG_FILE}" 2>/dev/null || true
 
 printf '{"hookSpecificOutput":{"hookEventName":"Stop","additionalContext":""}}\n'
 exit 0

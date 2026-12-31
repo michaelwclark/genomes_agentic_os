@@ -86,12 +86,26 @@ does not write history.
 
 | Input or outcome | How to interpret it |
 | --- | --- |
-| Current heartbeat | Liveness only. A changed checkpoint or evidence reference advances reported progress. |
+| Current heartbeat | Liveness only. Only a checkpoint or evidence reference first seen in this revision advances reported progress. |
 | `wait_reason` and future `wait_until` | Suppress stale progress through a bounded CI or review wait. Keep sending heartbeats. |
-| `failure` | Two consecutive failures without progress escalate the recommendation to the master. |
+| `failure` | Two consecutive failures without progress produce one master referral for that failure streak. |
 | `blocker`, `drift` or `context_degraded` | Report an explicit blocker or observed problem. The domain controller assesses correctness. |
 | `offline` or `stale` | Check the host or compare the last meaningful progress with the approved objective. These are signals, not proof of failure. |
 | `unknown` | The authority or binding cannot be confirmed. Leave recovery to Fabric. |
+
+A reference remains known if a report omits it and a later report restores it.
+Alternating old references and relabeling the same evidence cannot refresh the
+progress clock. Use distinct, stable references for genuinely new output.
+A new reference or a report clearing the failure resets the streak. A change
+in verified criteria updates the live review without repeating a referral.
+The first write for an older revision indexes existing reports without modifying
+their contents. Verified evidence still belongs only to its specific snapshot.
+
+Older decisions lack observation IDs. On upgrade, Doctor preserves a prior
+referral dated at or after the second failure of an unresolved streak. If both
+failure reports were delayed and predate the old decision, the original order
+may be ambiguous. The master should inspect current gaps and the decision
+history before acting. New observations update the referral state atomically.
 
 Use a fresh observation ID and a strictly increasing time. Exact replays do
 not refresh the heartbeat. If the observation changes, earlier attestations
