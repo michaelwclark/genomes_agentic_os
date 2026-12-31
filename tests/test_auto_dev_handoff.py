@@ -14,7 +14,8 @@ from genomes_agentic_os.auto_dev_handoff import (
     CAPABILITY, AutoDevHandoffExecutor, HandoffPlan, UncertainEffect,
 )
 from genomes_agentic_os.execution_fabric_remote import (
-    ExecutionFabricClient, RemoteFabricWorker, TaskExecutionError, execute_assignment,
+    ExecutionFabricApiError, ExecutionFabricClient, ExecutionFabricTransportError,
+    RemoteFabricWorker, TaskExecutionError, execute_assignment,
 )
 from test_development_delivery import _git, _project, _repository
 from test_execution_fabric_remote import FakeClient, Response, _assignment, _root
@@ -166,3 +167,92 @@ def test_checkpoint_transport_binds_active_lease() -> None:
     assert client.checkpoint_attempt(
         attempt, worker_id="host-a", lease_token=token, fabric_epoch=5, checkpoint={"version": 2},
     ) == {"version": 2}
+
+
+def test_checkpoint_retries_same_write_without_repeating_step(tmp_path: Path) -> None:
+    repo, commit = _repository(tmp_path)
+    root = _host(tmp_path, repo)
+    requests = []
+    ran = []
+
+    class RecoveringClient(Client):
+        def checkpoint_attempt(self, attempt_id: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["checkpoint"]["version"] == 1:
+                return super().checkpoint_attempt(attempt_id, **kwargs)
+            requests.append(json.dumps([attempt_id, kwargs], sort_keys=True))
+            if len(requests) == 1:
+                raise ExecutionFabricApiError(503, "leadership_fenced", "before commit")
+            if len(requests) == 2:
+                super().checkpoint_attempt(attempt_id, **kwargs)
+                raise ExecutionFabricTransportError("lost receipt after commit")
+            return self.cursor
+
+    client = RecoveringClient(_work(1))
+    plan = HandoffPlan("acme", "app", commit, (("verify", ran.append),), effect_types=("example.receipt",))
+    result = _worker(root, client, "first", plan).work(max_tasks=1)
+    assert len(requests) == 3 and len(set(requests)) == 1
+    assert len(ran) == 1 and client.cursor["version"] == 2
+    assert result["completed"] == 1 and not client.failed
+    assert len(client.completed) == 1 and len(client.completed[0][1]["effects"]) == 1
+
+
+@pytest.mark.parametrize("uncertain, lost_reply", [(False, False), (False, True), (True, False), (True, True)])
+def test_checkpoint_exhaustion_requires_proven_safe_retry(
+    tmp_path: Path, uncertain: bool, lost_reply: bool,
+) -> None:
+    repo, commit = _repository(tmp_path)
+    root = _host(tmp_path, repo)
+    requests = []
+    ran = []
+
+    def verify(path: Path) -> None:
+        ran.append(path)
+        if uncertain:
+            raise UncertainEffect("private details")
+
+    class UnavailableClient(Client):
+        def checkpoint_attempt(self, attempt_id: str, **kwargs: Any) -> dict[str, Any]:
+            if kwargs["checkpoint"]["version"] == 1:
+                return super().checkpoint_attempt(attempt_id, **kwargs)
+            requests.append(json.dumps([attempt_id, kwargs], sort_keys=True))
+            if lost_reply and len(requests) == 1:
+                raise ExecutionFabricTransportError("private details")
+            raise ExecutionFabricApiError(503, "leadership_unavailable", "private details")
+
+    client = UnavailableClient(_work(1))
+    plan = HandoffPlan("acme", "app", commit, (("verify", verify),), effect_types=("example.receipt",))
+    result = _worker(root, client, "first", plan).work(max_tasks=1)
+    assert len(requests) == 3 and len(set(requests)) == 1
+    assert len(ran) == 1 and not client.completed
+    assert result["failed"] == 1 and len(client.failed) == 1
+    failure = client.failed[0][1]
+    safe = not (uncertain or lost_reply)
+    assert failure["retryable"] is safe
+    assert failure["error_code"] == ("checkpoint_unavailable" if safe else "effect_reconciliation_required")
+    assert "private details" not in json.dumps([requests, failure])
+
+
+def test_lost_quarantine_receipt_then_fencing_never_claims_success(tmp_path: Path) -> None:
+    repo, commit = _repository(tmp_path)
+    root = _host(tmp_path, repo)
+    ran = []
+
+    def verify(path: Path) -> None:
+        ran.append(path)
+        raise UncertainEffect()
+
+    class QuarantinedClient(Client):
+        def checkpoint_attempt(self, attempt_id: str, **kwargs: Any) -> dict[str, Any]:
+            if self.cursor.get("effectState") == "uncertain":
+                raise ExecutionFabricApiError(409, "conflict", "attempt fenced")
+            receipt = super().checkpoint_attempt(attempt_id, **kwargs)
+            if receipt["effectState"] == "uncertain":
+                raise ExecutionFabricTransportError("lost quarantine receipt")
+            return receipt
+
+    client = QuarantinedClient(_work(1))
+    plan = HandoffPlan("acme", "app", commit, (("verify", verify),))
+    with pytest.raises(ExecutionFabricApiError, match="attempt fenced"):
+        _worker(root, client, "first", plan).work(max_tasks=1)
+    assert len(ran) == 1 and client.cursor["effectState"] == "uncertain"
+    assert not client.completed and not client.failed

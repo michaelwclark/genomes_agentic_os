@@ -13,13 +13,15 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Callable, Mapping
 from uuid import UUID
 
 from .development_delivery import load_development_profile, project_root, select_development_repository
 from .execution_fabric_config import resolve_execution_fabric_host_id
 from .execution_fabric_remote import (
-    HANDOFF_CAPABILITY, AttemptQuarantined, ExecutionFabricClient, TaskExecutionError,
+    HANDOFF_CAPABILITY, AttemptQuarantined, ExecutionFabricApiError, ExecutionFabricClient,
+    ExecutionFabricTransportError, TaskExecutionError, _is_transient_leadership_api_error,
     execute_assignment, validate_task_route,
 )
 from .scaffold import project_worktree_root, register_project_worktree
@@ -147,10 +149,36 @@ class AutoDevHandoffExecutor:
                 "commit": plan.commit, "planDigest": digest,
                 "effectState": "uncertain" if uncertain else "outbox_only",
             }
-            receipt = self.client.checkpoint_attempt(
-                attempt_id, worker_id=self.worker_id, lease_token=assignment["leaseToken"],
-                fabric_epoch=assignment["fabricEpoch"], checkpoint=body,
-            )
+            # Only the identical cursor is idempotent under this live lease.
+            # Never rerun a stage or advance the version to recover a lost reply.
+            outcome_unknown = uncertain
+            for delay in (0, 0.1, 0.2):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    receipt = self.client.checkpoint_attempt(
+                        attempt_id, worker_id=self.worker_id, lease_token=assignment["leaseToken"],
+                        fabric_epoch=assignment["fabricEpoch"], checkpoint=body,
+                    )
+                    break
+                except ExecutionFabricApiError as exc:
+                    if not _is_transient_leadership_api_error(exc):
+                        raise
+                except ExecutionFabricTransportError:
+                    # A later leadership refusal cannot disprove an earlier commit.
+                    outcome_unknown = True
+            else:
+                if outcome_unknown:
+                    raise TaskExecutionError(
+                        "effect_reconciliation_required",
+                        "Checkpoint or effect outcome unknown. Reconcile before retry.",
+                        retryable=False,
+                    )
+                raise TaskExecutionError(
+                    "checkpoint_unavailable",
+                    "Leadership unavailable before checkpoint admission.",
+                    retryable=True,
+                )
             expected = {**body, "attemptId": attempt_id, "fabricEpoch": assignment["fabricEpoch"]}
             if receipt == {**expected, "effectState": "uncertain"}:
                 raise AttemptQuarantined("Effect reconciliation required") from None

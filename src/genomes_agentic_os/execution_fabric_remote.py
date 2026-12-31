@@ -3410,6 +3410,18 @@ class RemoteFabricWorker:
                         continue
                     del active[future]
                     try:
+                        # A completed executor cannot recover by polling its
+                        # Future again. Only terminal delivery can be retried
+                        # below. An unclassified executor may have run effects.
+                        failure = future.exception()
+                        if isinstance(failure, ExecutionFabricApiError) and (
+                            _is_transient_leadership_api_error(failure)
+                        ):
+                            raise TaskExecutionError(
+                                "executor_outcome_unknown",
+                                "Execution interrupted. Reconcile effects before retry.",
+                                retryable=False,
+                            )
                         outcome = future.result()
                         task_id = str((assignment.get("task") or {}).get("id") or "")
                         artifact_receipts = [

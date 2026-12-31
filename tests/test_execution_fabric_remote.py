@@ -3094,3 +3094,46 @@ def test_cli_dead_letter_replay_rejects_empty_actor(
 
     assert exit_code == 2
     assert "--actor is required" in capsys.readouterr().err
+
+
+def test_worker_retries_failure_delivery_only_after_executor_leadership_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executions = []
+    deliveries = []
+    waits = []
+    sleep = execution_fabric_remote.time.sleep
+
+    def bounded_wait(seconds):
+        if seconds >= 1:
+            waits.append(seconds)
+            if len(waits) > 1:
+                pytest.fail("worker stuck polling a failed executor future")
+        else:
+            sleep(seconds)
+
+    def execute(_root, assignment):
+        executions.append(assignment["attemptId"])
+        raise ExecutionFabricApiError(503, "leadership_fenced", "private details")
+
+    class DelayedFailureClient(FakeClient):
+        def fail_attempt(self, attempt_id, **kwargs):
+            deliveries.append((attempt_id, kwargs))
+            if len(deliveries) == 1:
+                raise ExecutionFabricApiError(503, "leadership_unavailable", "try again")
+            return super().fail_attempt(attempt_id, **kwargs)
+
+    monkeypatch.setattr(execution_fabric_remote.time, "sleep", bounded_wait)
+    client = DelayedFailureClient([_assignment(1)])
+    result = RemoteFabricWorker(
+        client,  # type: ignore[arg-type]
+        root=tmp_path, worker_id="worker-one", bootstrap_id="worker-bootstrap-one",
+        host_id="bigmac", queues=["non_llm"], heartbeat_seconds=1, executor=execute,
+    ).work(max_tasks=1)
+    assert executions == [_assignment(1)["attemptId"]]
+    assert result["failed"] == 1 and not client.completed
+    assert len(client.failed) == 1 and deliveries == 2 * client.failed
+    failure = client.failed[0][1]
+    assert failure["error_code"] == "executor_outcome_unknown"
+    assert failure["retryable"] is False
+    assert "private details" not in failure["error_summary"]
