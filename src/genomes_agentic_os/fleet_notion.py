@@ -81,8 +81,11 @@ def clean(row: dict[str, Any]) -> dict[str, Any]:
         url = row.get(name)
         if url and (not isinstance(url, str) or len(url) > 300 or not pattern.fullmatch(url)):
             raise Hold("unsafe_link")
-        if field == "Tracker" and url and url.split("/")[5] != key:
-            raise Hold("wrong_tracker")
+        if field == "Tracker" and url:
+            if url.split("/")[5] != key:
+                raise Hold("wrong_tracker")
+            # Human-readable slugs can contain private assignment details.
+            url = "https://linear.app/genomes/issue/" + key
         out[field] = url or None
     return out
 

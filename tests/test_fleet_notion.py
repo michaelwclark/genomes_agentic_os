@@ -230,3 +230,12 @@ def test_viewer_export_does_not_clear_rejected_links(tmp_path, monkeypatch):
     trusted = fleet.read_snapshot(path)
     assert "#33" in render(trusted)
     assert fn.clean(trusted["items"][0])["PR"] == url.rstrip("/")
+
+
+def test_direct_writer_omits_tracker_title_after_identity_check():
+    original = RAW["tracker_url"]
+    row = fn.clean(dict(RAW, tracker_url=original + "/private-title"))
+    assert row["Tracker"] == original
+    assert "private-title" not in json.dumps(fn.properties(row))
+    with pytest.raises(fn.Hold, match="wrong_tracker"):
+        fn.clean(dict(RAW, tracker_url=original.replace("999", "998") + "/private-title"))
