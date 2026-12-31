@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteWitnessStore } from "../src/sqlite-store.js";
 import type { WitnessConfig } from "../src/config.js";
 import { buildServer } from "../src/server.js";
 import { InMemoryWitnessStore } from "../src/store.js";
@@ -371,5 +375,188 @@ describe("leadership HTTP contract", () => {
     });
     expect(missing.statusCode).toBe(404);
     await server.close();
+  });
+});
+
+describe("disconnected recovery evidence", () => {
+  const attestor = generateKeyPairSync("ed25519");
+  const url = "/api/v1/admin/leadership/recovery-preflight";
+  const headers = { authorization: "Bearer " + config.adminToken };
+  const start = Date.parse("2026-12-30T20:00:00.000Z");
+  const at = (seconds: number) => new Date(start + seconds * 1000).toISOString();
+  const options = {
+    ...config,
+    allowDegradedPrimary: true,
+    recoveryAttestorPublicKey: attestor.publicKey,
+    candidateTokens: { ...config.candidateTokens, third: "e".repeat(32) },
+  };
+  const evidence = {
+    type: "execution-fabric-recovery-evidence/v1",
+    clusterId: config.clusterId,
+    leader: config.initialLeader,
+    candidate: "bigmac",
+    epoch: 1,
+    timelineId: 1,
+    upstreamSystemId: "7600000000000000000",
+    configDigest: config.initialConfigDigest,
+    fencedAt: at(92),
+    issuedAt: at(95),
+    expiresAt: at(145),
+    hardFenceReceipt: "1".repeat(64),
+    checkpointReceipt: "2".repeat(64),
+    checkpointWalPosition: 1000,
+    sourceManifest: "3".repeat(64),
+    restoredManifest: "3".repeat(64),
+    reconciledEffectsReceipt: "4".repeat(64),
+  };
+  function signed(overrides: Record<string, unknown> = {}, signer = attestor) {
+    const bytes = Buffer.from(JSON.stringify({ ...evidence, ...overrides }));
+    return {
+      payload: bytes.toString("base64url"),
+      signature: sign(null, bytes, signer.privateKey).toString("base64url"),
+    };
+  }
+
+  async function setup(store = new InMemoryWitnessStore()) {
+    let now = start;
+    const witness = new LeadershipWitness(options, store, { now: () => new Date(now) });
+    await witness.initialize();
+    const fields = {
+      healthy: true,
+      timelineId: 1,
+      receiveLsn: "0/3E8",
+      replayLsn: "0/3E8",
+      receiveWalPosition: 1000,
+      replayWalPosition: 1000,
+      replicaLagBytes: 0,
+      upstreamSystemId: evidence.upstreamSystemId,
+      lastMessageAt: at(0),
+      configDigest: evidence.configDigest,
+    };
+    await witness.updateCandidate("genomesbox", {
+      ...fields, inRecovery: false, receiverState: "not_applicable", lagMeasuredAt: at(0),
+    });
+    now = Date.parse(at(93));
+    for (const candidate of ["bigmac", "third"]) {
+      await witness.updateCandidate(candidate, {
+        ...fields, inRecovery: true, receiverState: "disconnected", lagMeasuredAt: at(93),
+      });
+    }
+    now = Date.parse(at(96));
+    return { server: buildServer(options, witness), witness, store };
+  }
+
+  it("retains a hold after authenticated preflight and rejects a replay across restart", async () => {
+    const file = join(mkdtempSync(join(tmpdir(), "witness-check-")), "test.sqlite3");
+    const { server, store } = await setup(new SqliteWitnessStore(file, config.clusterId, {
+      allowInitialBootstrap: true,
+    }));
+    const request = { method: "POST" as const, headers, url, payload: signed() };
+    const before = await store.getState();
+    try {
+      const denied = await server.inject({ ...request, headers: { authorization: "Bearer " + config.readerToken } });
+      expect(denied.statusCode).toBe(401);
+      const malformed = await server.inject({ ...request, payload: { approval: true } });
+      expect(malformed.statusCode).toBe(400);
+      const accepted = await server.inject(request);
+      expect(accepted.statusCode).toBe(200);
+      expect(accepted.json()).toMatchObject({
+        decision: "held", evidenceVerified: true, promotionAllowed: false, blockers: [],
+      });
+      expect(accepted.json()).not.toHaveProperty("fenceToken");
+      const promote = await server.inject({
+        method: "POST",
+        url: "/api/v1/admin/leadership/promote",
+        headers,
+        payload: {
+          promotionId: "00000000-0000-4000-8000-000000000201",
+          candidate: "bigmac",
+          expectedLeader: "genomesbox",
+          expectedEpoch: 1,
+          incidentDigest: "a".repeat(64),
+          authorityMode: "degraded_primary",
+          degradedDurationSeconds: 600,
+        },
+      });
+      expect(promote.statusCode).toBe(409);
+      expect(promote.json().message).toContain("wal_receiver_not_streaming");
+      expect(await store.getState()).toEqual(before);
+    } finally {
+      await server.close();
+      await store.close();
+    }
+    const reopened = new SqliteWitnessStore(file, config.clusterId);
+    const restarted = new LeadershipWitness(options, reopened, { now: () => new Date(at(98)) });
+    try {
+      expect((await restarted.recoveryPreflight(request.payload)).blockers)
+        .toEqual(["replayed_recovery_evidence"]);
+      expect(await reopened.getState()).toEqual(before);
+      const audit = await reopened.listAudit(2);
+      expect(audit.map(a => a.eventType)).toEqual(["recovery_preflight", "recovery_preflight"]);
+      expect(JSON.stringify(audit)).not.toContain(request.payload.payload);
+    } finally {
+      await reopened.close();
+    }
+  });
+
+  it("rejects unsigned, self-issued, stale, mismatched and incomplete statements", async () => {
+    const { server, store, witness } = await setup();
+    const before = await store.getState();
+    try {
+      const unconfigured = new LeadershipWitness(config, store);
+      expect((await unconfigured.recoveryPreflight(signed())).blockers)
+        .toEqual(["independent_attestor_unconfigured"]);
+      expect((await witness.recoveryPreflight(signed({}, signingKeys))).blockers)
+        .toEqual(["untrusted_recovery_evidence"]);
+      for (const overrides of [
+        { hardFenceReceipt: undefined }, { checkpointReceipt: undefined },
+        { reconciledEffectsReceipt: undefined }, { restoredManifest: "7".repeat(64) },
+        { epoch: 2 }, { upstreamSystemId: "2" }, { timelineId: 2 }, { clusterId: "other" },
+        { checkpointWalPosition: 1001 }, { checkpointWalPosition: 999 },
+        { expiresAt: at(96) }, { fencedAt: at(1) }, { issuedAt: at(100) },
+        { candidate: evidence.leader }, { configDigest: "6".repeat(64) },
+      ]) {
+        const result = await server.inject({ method: "POST", headers, url, payload: signed(overrides) });
+        expect(result.statusCode).toBe(409);
+        expect(result.json()).toMatchObject({ decision: "held", evidenceVerified: false });
+      }
+      expect(await store.getState()).toEqual(before);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("refuses contradictory WAL data and a changed snapshot before the audit commits", async () => {
+    const { server, store, witness } = await setup();
+    try {
+      const current = (await store.listCandidates()).find(c => c.candidate === "bigmac")!;
+      const { candidate, observedAtEpoch: _, ...update } = current;
+      const record = store.recordRecoveryCheck.bind(store);
+      store.recordRecoveryCheck = async (...args) => {
+        await witness.updateCandidate(candidate, { ...update, receiveLsn: "0/3E9" });
+        return record(...args);
+      };
+      expect((await witness.recoveryPreflight(signed())).blockers)
+        .toEqual(["recovery_snapshot_changed"]);
+      expect((await witness.recoveryPreflight(signed())).blockers)
+        .toEqual(["replica_checkpoint_mismatch"]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("serializes competing candidate evidence without authorizing either host", async () => {
+    const { witness, server } = await setup();
+    try {
+      const replies = await Promise.all(["bigmac", "third"].map(candidate =>
+        witness.recoveryPreflight(signed({ candidate })),
+      ));
+      expect(replies.filter(r => r.evidenceVerified)).toHaveLength(1);
+      expect(replies.flatMap(r => r.blockers)).toEqual(["conflicting_recovery_evidence"]);
+      expect(replies.every(r => !r.promotionAllowed)).toBe(true);
+      expect(await witness.status()).toMatchObject({ currentLeader: "genomesbox", fabricEpoch: 1 });
+    } finally {
+      await server.close();
+    }
   });
 });

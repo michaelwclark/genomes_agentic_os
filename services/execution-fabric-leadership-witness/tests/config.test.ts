@@ -1,7 +1,7 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, createPublicKey } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
 
@@ -118,4 +118,19 @@ describe("witness config", () => {
       }),
     ).toThrow(/must not exceed 300 seconds/);
   });
+});
+
+it("only accepts an independent recovery public key", () => {
+  const env = environment();
+  const path = env.WITNESS_SIGNING_PRIVATE_KEY_FILE + ".pub";
+  const load = () => loadConfig({ ...env, WITNESS_RECOVERY_ATTESTOR_PUBLIC_KEY_FILE: path });
+  expect(loadConfig(env).recoveryAttestorPublicKey).toBeUndefined();
+  writeFileSync(path, readFileSync(env.WITNESS_SIGNING_PRIVATE_KEY_FILE));
+  expect(load).toThrow(/PEM public key/);
+  const exported = { format: "pem", type: "spki" } as const;
+  writeFileSync(path, createPublicKey(readFileSync(env.WITNESS_SIGNING_PRIVATE_KEY_FILE)).export(exported));
+  expect(load).toThrow(/independent/);
+  const independent = generateKeyPairSync("ed25519").publicKey;
+  writeFileSync(path, independent.export(exported));
+  expect(load().recoveryAttestorPublicKey?.equals(independent)).toBe(true);
 });

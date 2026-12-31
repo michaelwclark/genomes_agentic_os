@@ -13,6 +13,7 @@ import {
   hostIdSchema,
   promotionSchema,
 } from "./contracts.js";
+import { recoveryCheckSchema } from "./recovery.js";
 import { openApiDocument } from "./openapi.js";
 import {
   LeadershipWitness,
@@ -130,6 +131,10 @@ export function buildServer(
       );
     },
   );
+  server.post("/api/v1/admin/leadership/recovery-preflight", async (request, reply) => {
+    const result = await witness.recoveryPreflight(recoveryCheckSchema.parse(request.body));
+    return reply.status(result.evidenceVerified ? 200 : 409).send(result);
+  });
   server.post("/api/v1/admin/leadership/promote", async (request) =>
     witness.promote(promotionSchema.parse(request.body)),
   );

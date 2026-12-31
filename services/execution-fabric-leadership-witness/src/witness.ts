@@ -7,6 +7,7 @@ import {
   timingSafeEqual,
   verify,
 } from "node:crypto";
+import { evaluateRecovery, type RecoveryCheck } from "./recovery.js";
 import type { WitnessConfig } from "./config.js";
 import type {
   AuditRecord,
@@ -116,7 +117,7 @@ export class LeadershipWitness {
       reasons.push("wal_receiver_not_streaming");
     }
     if (
-      candidate.observedAtEpoch <
+      candidate.observedAtEpoch <=
       nowEpoch - this.config.candidateFreshnessSeconds
     ) {
       reasons.push("candidate_observation_stale");
@@ -192,7 +193,7 @@ export class LeadershipWitness {
       reasons.push("standalone_primary_receiver_state_invalid");
     }
     if (
-      candidate.observedAtEpoch <
+      candidate.observedAtEpoch <=
       nowEpoch - this.config.candidateFreshnessSeconds
     ) {
       reasons.push("candidate_observation_stale");
@@ -225,11 +226,17 @@ export class LeadershipWitness {
     authorityMode: LeadershipState["authorityMode"],
     degradedUntil: string | null,
     configDigest: string,
+    observedAtEpoch: number | undefined,
   ): string {
-    const expiresAt = new Date(
-      new Date(occurredAt).getTime() +
-        this.config.candidateFreshnessSeconds * 1000,
-    ).toISOString();
+    // A read is not a heartbeat. Never issue a proof valid beyond the same
+    // observation that the atomic promotion guard uses to fence this leader.
+    const issued = Date.parse(occurredAt);
+    const ttl = this.config.candidateFreshnessSeconds * 1000;
+    const expiresAt = new Date(Math.min(
+      issued + ttl,
+      observedAtEpoch === undefined ? issued : observedAtEpoch * 1000 + ttl,
+      degradedUntil === null ? Infinity : Date.parse(degradedUntil),
+    )).toISOString();
     const payload = Buffer.from(
       JSON.stringify({
         v: 2,
@@ -386,6 +393,8 @@ export class LeadershipWitness {
   }
 
   async status() {
+    // Do not sign from an in-memory snapshot after losing the storage lease.
+    await this.store.ready();
     const [state, candidates, rotationPreparations] = await Promise.all([
       this.store.getState(),
       this.store.listCandidates(),
@@ -475,6 +484,7 @@ export class LeadershipWitness {
       state.authorityMode,
       state.degradedUntil,
       state.configDigest,
+      leaderCandidate?.observedAtEpoch,
     );
     return {
       apiVersion: "execution-fabric-leadership/v1",
@@ -1361,6 +1371,34 @@ export class LeadershipWitness {
     }
   }
 
+  /** Record a diagnostic result only. Never create a leadership proof here. */
+  async recoveryPreflight(request: RecoveryCheck) {
+    await this.store.ready();
+    const [state, candidates] = await Promise.all([
+      this.store.getState(),
+      this.store.listCandidates(),
+    ]);
+    const { blockers, anchor } = evaluateRecovery(
+      this.config, state, candidates, request, this.now().getTime(),
+    );
+    const audit = this.auditRecord("recovery_preflight", {
+      blockers, fabricEpoch: state.fabricEpoch, evidenceDigest: sha256(request.payload),
+    });
+    const rejected = await this.store.recordRecoveryCheck(
+      state, candidates, blockers.length ? undefined : anchor, audit,
+    );
+    return {
+      apiVersion: "execution-fabric-leadership/v1",
+      decision: "held",
+      evidenceVerified: !blockers.length && !rejected.length && Boolean(anchor),
+      blockers: [...blockers, ...rejected],
+      receiptId: audit.auditId,
+      fabricEpoch: state.fabricEpoch,
+      promotionAllowed: false,
+      nextRequiredAction: "restore_streaming_and_recheck_eligibility",
+    };
+  }
+
   async promote(request: PromotionRequest) {
     const requestDigest = sha256(JSON.stringify(request));
     const replay = await this.store.getPromotion(request.promotionId);
@@ -1443,6 +1481,7 @@ export class LeadershipWitness {
       authorityMode,
       degradedUntil,
       state.configDigest,
+      candidate.observedAtEpoch,
     );
     const nextState: LeadershipState = {
       currentLeader: request.candidate,
@@ -1795,6 +1834,7 @@ export class LeadershipWitness {
       "synchronous",
       null,
       plan.configDigest,
+      target.observedAtEpoch,
     );
     const nextState: LeadershipState = {
       currentLeader: plan.to,

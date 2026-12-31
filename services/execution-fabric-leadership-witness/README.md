@@ -69,6 +69,7 @@ configuration, public key, and drill receipt before reconnecting candidates.
 | `GET` | `/openapi.json` | none | Versioned contract |
 | `GET` | `/api/v1/admin/leadership/status` | Reader | Leader, epoch, candidates, promotion gate |
 | `PUT` | `/api/v1/admin/leadership/candidates/{candidate}` | Matching candidate | Measured replication and config observation |
+| `POST` | `/api/v1/admin/leadership/recovery-preflight` | Admin | Check disconnected recovery evidence and persist the result with no authority transfer |
 | `POST` | `/api/v1/admin/leadership/promote` | Admin | Idempotent conditional promotion |
 | `GET` | `/api/v1/admin/leadership/promotions/{promotionId}` | Admin | Crash/retry receipt lookup |
 | `POST` | `/api/v1/admin/leadership/config-digest-rotations/prepare` | Admin | Prepare fenced policy rotation |
@@ -82,6 +83,63 @@ All state-changing receipts use
 `apiVersion: execution-fabric-leadership/v1`. Status responses carry a
 short-lived signed leadership proof. Consumers verify cluster, leader, epoch,
 receipt ID, expiry, policy digest, and Ed25519 signature before admitting work.
+
+## Disconnected standby recovery
+
+A status poll cannot extend the last leader observation. The signed proof
+expires at the earliest of the observation deadline, the signing lifetime,
+and any degraded authority deadline. With no leader report or a stale report,
+status remains readable but its proof is already expired. Consumers must verify
+expiry on every mutation. A lost witness storage lease stops proof issuance.
+Do not shorten the configured freshness interval on a running cluster. During
+an upgrade or rollback, hold writers until all prior proofs have expired.
+
+The recovery preflight is an optional diagnostic for a disconnected replica.
+It never changes the epoch, releases work, or substitutes for streaming
+replication. Without independent evidence, hold the writers. Restore streaming
+and repeat eligibility checks before considering a transfer. For a returning
+host, use the existing authorized reseed, fresh eligibility report, failback
+plan and explicit approval sequence.
+
+### Evidence contract
+
+An independent verifier outside both candidates must check the old writer's
+hard fence, the final durable PostgreSQL checkpoint, the artifact manifests
+and previous external effect receipts. Quarantine unresolved effects. Sign
+only after those checks pass. The witness checks the attestation and local
+measurements. It cannot inspect the physical fence itself. This service ships
+no external verifier and generates no credentials. Its optional
+`WITNESS_RECOVERY_ATTESTOR_PUBLIC_KEY_FILE` must contain the verifier's PEM
+Ed25519 public key, distinct from the witness key. Leave it unset to refuse
+all recovery checks. The existing installer does not provision this mount.
+
+Send an admin-authenticated JSON object containing unpadded base64url
+`payload` and `signature`. Sign the original UTF-8 JSON bytes with Ed25519
+before encoding. The strict payload in `src/recovery.ts` contains these fields.
+
+- `type` equals `execution-fabric-recovery-evidence/v1`. Bind `clusterId`,
+  `leader`, `candidate`, `epoch`, `timelineId`, `upstreamSystemId` and `configDigest`
+  to the current witness state.
+- Supply UTC `fencedAt`, `issuedAt` and `expiresAt`. The fence must follow the
+  last leader observation. Collect the disconnected replica measurement after
+  fencing and before signing. Both the fence age and signed lifetime must fit
+  the configured freshness window. The old lease must have expired.
+- Supply SHA-256 digests of `hardFenceReceipt`, `checkpointReceipt`,
+  `reconciledEffectsReceipt`, `sourceManifest` and `restoredManifest`.
+  The manifests must match. Set `checkpointWalPosition` to the final byte
+  position, at least the accepted fresh leader baseline and equal to the
+  replica's receive and replay positions, including both LSN strings.
+
+HTTP 200 means the evidence matched. HTTP 409 returns the reason for refusal.
+Both outcomes record a redacted audit receipt and return `decision=held`,
+`promotionAllowed=false`. The optional SQLite snapshot field `recoveryAnchor`
+binds one recovery to the epoch. Replays and conflicting targets are refused
+across restarts. A newer signature can confirm only the same facts.
+To withdraw this feature, keep producers held, preserve the database,
+sentinel and backup together, and remove the optional key from the next
+approved configuration. Do not roll back the witness database or epoch.
+The default one-hour degraded cap remains in force unless explicitly changed.
+The test-only two-hour policy does not authorize live degraded operation.
 
 ## Development
 

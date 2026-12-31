@@ -52,7 +52,7 @@ const standaloneOperatorOverride = {
   },
 };
 
-function fixture() {
+function fixture(overrides: Partial<WitnessConfig> = {}) {
   let now = new Date("2026-07-24T20:00:00.000Z");
   let id = 0;
   let tokenId = 0;
@@ -95,7 +95,7 @@ function fixture() {
       });
     }
   }
-  const witness = new TestWitness(config, store, {
+  const witness = new TestWitness({ ...config, ...overrides }, store, {
     now: () => now,
     randomToken: () =>
       `plan-token-${String(++tokenId).padStart(28, "0")}`,
@@ -910,6 +910,98 @@ describe("leadership witness", () => {
         incidentDigest: "b".repeat(64),
       }),
     ).rejects.toBeInstanceOf(WitnessConflictError);
+  });
+
+  function expiration(token: string): string {
+    const [, payload, signature] = token.split(".");
+    expect(verify(null, Buffer.from(payload!), signingKeys.publicKey,
+      Buffer.from(signature!, "base64url"))).toBe(true);
+    return JSON.parse(Buffer.from(payload!, "base64url").toString()).expiresAt;
+  }
+
+  const healthy = { healthy: true, replicaLagBytes: 0, configDigest: config.initialConfigDigest };
+  const takeover = {
+    candidate: "bigmac",
+    expectedLeader: "genomesbox",
+    expectedEpoch: 1,
+    incidentDigest: "d".repeat(64),
+    authorityMode: "degraded_primary" as const,
+    degradedDurationSeconds: 600,
+  };
+
+  it("does not renew stale leader proofs on reads during a partition", async () => {
+    const { witness, advance } = fixture();
+    await witness.initialize();
+    const initial = await witness.status();
+    expect(expiration(initial.leadershipToken)).toBe(initial.sampledAt);
+    await witness.updateCandidate("genomesbox", healthy);
+    const deadline = "2026-07-24T20:01:30.000Z";
+    advance(89);
+    expect(expiration((await witness.status()).leadershipToken)).toBe(deadline);
+    await expect(witness.promote(takeover)).rejects.toThrow(/not eligible/);
+    advance(2);
+    await witness.updateCandidate("bigmac", healthy);
+    const stale = await witness.status();
+    expect(stale.promotionAllowed).toBe(true);
+    expect(expiration(stale.leadershipToken)).toBe(deadline);
+    expect((await witness.promote(takeover)).fabricEpoch).toBe(2);
+  });
+
+  it("preserves the original lease when an older report arrives late", async () => {
+    const { witness, advance } = fixture();
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    advance(2);
+    await expect(witness.updateCandidate("genomesbox", {
+      ...healthy, observedAt: "2026-07-24T19:59:45.000Z",
+    })).rejects.toThrow(/moved backwards/);
+    advance(78);
+    await witness.updateCandidate("bigmac", healthy);
+    await expect(witness.promote(takeover)).rejects.toThrow(/lease has not expired/);
+  });
+
+  it("refuses to sign after losing the durable witness lease", async () => {
+    const { witness, store } = fixture();
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    store.ready = async () => { throw new Error("lease lost"); };
+    await expect(witness.status()).rejects.toThrow(/lease lost/);
+  });
+
+  it("does not commit an already expired transfer at the freshness boundary", async () => {
+    const { witness, advance } = fixture();
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    advance(1);
+    await witness.updateCandidate("bigmac", healthy);
+    advance(config.candidateFreshnessSeconds);
+    await expect(witness.promote(takeover)).rejects.toThrow(/candidate_observation_stale/);
+  });
+
+  it("never extends an explicitly bounded degraded window through status reads", async () => {
+    const { witness, advance } = fixture({ maxDegradedPrimarySeconds: 7200 });
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    advance(91);
+    await witness.updateCandidate("bigmac", healthy);
+    const receipt = await witness.promote({ ...takeover, degradedDurationSeconds: 7200 });
+    for (const delta of [7199, 2]) {
+      advance(delta);
+      await witness.updateCandidate("bigmac", {
+        ...healthy, inRecovery: false, timelineId: 2, receiverState: "not_applicable",
+      });
+      expect(expiration((await witness.status()).leadershipToken)).toBe(receipt.degradedUntil);
+    }
+  });
+
+  it("rejects two hours of degraded operation under the one-hour default", async () => {
+    const { witness, advance } = fixture();
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    advance(91);
+    await witness.updateCandidate("bigmac", healthy);
+    await expect(witness.promote({ ...takeover, degradedDurationSeconds: 7200 }))
+      .rejects.toThrow(/duration exceeds witness policy/);
   });
 
   it("persists signed time-bounded degraded-primary authority", async () => {

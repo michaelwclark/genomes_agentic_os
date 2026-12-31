@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import type { RecoveryAnchor } from "./recovery.js";
 import type {
   AuditRecord,
   CandidateRecord,
@@ -59,6 +61,12 @@ export interface WitnessStore {
   abortConfigDigestRotation(
     mutation: ConfigDigestRotationAbortMutation,
   ): Promise<ConfigDigestRotationAbortReceipt>;
+  recordRecoveryCheck(
+    state: LeadershipState,
+    candidates: CandidateRecord[],
+    anchor: RecoveryAnchor | undefined,
+    audit: AuditRecord,
+  ): Promise<string[]>;
   getPromotion(promotionId: string): Promise<PromotionReceipt | null>;
   promote(mutation: PromotionMutation): Promise<PromotionReceipt>;
   putFailbackPreparation(plan: FailbackPlan, audit: AuditRecord): Promise<void>;
@@ -73,6 +81,7 @@ export interface WitnessStore {
 export type WitnessStoreSnapshot = {
   schemaVersion: "execution-fabric-witness-store/v2";
   state?: LeadershipState;
+  recoveryAnchor?: RecoveryAnchor;
   promotions: PromotionReceipt[];
   candidates: CandidateRecord[];
   plans: FailbackPlan[];
@@ -193,7 +202,7 @@ function eligible(
   return Boolean(
     candidate?.healthy &&
       candidate.inRecovery &&
-      candidate.observedAtEpoch >= mutation.freshAfterEpoch &&
+      candidate.observedAtEpoch > mutation.freshAfterEpoch &&
       candidate.replicaLagBytes <= mutation.maxReplicaLagBytes &&
       candidate.receiverState === "streaming" &&
       Math.floor(new Date(candidate.lastMessageAt).getTime() / 1000) >=
@@ -209,6 +218,7 @@ function eligible(
 
 export class InMemoryWitnessStore implements WitnessStore {
   protected state: LeadershipState | undefined;
+  private recoveryAnchor: RecoveryAnchor | undefined;
   protected readonly candidates = new Map<string, CandidateRecord>();
   protected readonly promotions = new Map<string, PromotionReceipt>();
   protected readonly plans = new Map<string, FailbackPlan>();
@@ -234,6 +244,7 @@ export class InMemoryWitnessStore implements WitnessStore {
     return structuredClone({
       schemaVersion: "execution-fabric-witness-store/v2",
       ...(this.state ? { state: this.state } : {}),
+      ...(this.recoveryAnchor ? { recoveryAnchor: this.recoveryAnchor } : {}),
       promotions: [...this.promotions.values()],
       candidates: [...this.candidates.values()],
       plans: [...this.plans.values()],
@@ -255,6 +266,7 @@ export class InMemoryWitnessStore implements WitnessStore {
     for (const item of snapshot.promotions) {
       this.promotions.set(item.promotionId, structuredClone(item));
     }
+    this.recoveryAnchor = structuredClone(snapshot.recoveryAnchor);
     this.candidates.clear();
     for (const item of snapshot.candidates) {
       this.candidates.set(item.candidate, structuredClone(item));
@@ -316,6 +328,13 @@ export class InMemoryWitnessStore implements WitnessStore {
     audit: AuditRecord,
     leaderBaseline?: LeaderBaselineUpdate,
   ): Promise<void> {
+    // An out-of-order report must not shorten a previously granted lease.
+    // Check here, inside the synchronous write, so racing reports cannot
+    // both validate against the same earlier snapshot.
+    const previous = this.candidates.get(candidate.candidate);
+    if (previous && candidate.observedAtEpoch < previous.observedAtEpoch) {
+      throw new ConditionalWriteError("candidate observation moved backwards");
+    }
     if (leaderBaseline) {
       const state = this.requireState();
       if (
@@ -673,6 +692,33 @@ export class InMemoryWitnessStore implements WitnessStore {
     this.audit.push(structuredClone(mutation.audit));
     this.didMutate();
     return structuredClone(this.state);
+  }
+
+  /** Persist the read-set check, replay guard and redacted audit atomically. */
+  async recordRecoveryCheck(
+    state: LeadershipState,
+    candidates: CandidateRecord[],
+    anchor: RecoveryAnchor | undefined,
+    audit: AuditRecord,
+  ): Promise<string[]> {
+    const blockers: string[] = [];
+    const previous = this.recoveryAnchor;
+    if (anchor) {
+      if (!isDeepStrictEqual(state, this.requireState()) ||
+          !isDeepStrictEqual(candidates, [...this.candidates.values()])) {
+        blockers.push("recovery_snapshot_changed");
+      } else if (previous?.epoch === state.fabricEpoch && previous.binding !== anchor.binding) {
+        blockers.push("conflicting_recovery_evidence");
+      } else if (previous?.epoch === state.fabricEpoch && previous.issuedAt >= anchor.issuedAt) {
+        blockers.push("replayed_recovery_evidence");
+      } else {
+        this.recoveryAnchor = structuredClone(anchor);
+      }
+    }
+    if (blockers.length) audit.detail.blockers = blockers;
+    this.audit.push(structuredClone(audit));
+    this.didMutate();
+    return blockers;
   }
 
   async appendAudit(audit: AuditRecord): Promise<void> {

@@ -407,6 +407,41 @@ export const openApiDocument = {
         responses: { "200": { description: "Candidate observation receipt" } },
       },
     },
+    "/api/v1/admin/leadership/recovery-preflight": {
+      post: {
+        operationId: "checkDisconnectedRecoveryEvidence",
+        description:
+          "Verify an independent Ed25519 attestation over a recovery evidence payload. This operation records an audit receipt only and never transfers authority.",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                additionalProperties: false,
+                required: ["payload", "signature"],
+                properties: {
+                  payload: {
+                    type: "string", maxLength: 8192, pattern: "^[A-Za-z0-9_-]+$",
+                    description: "Base64url-encoded execution-fabric-recovery-evidence/v1 JSON.",
+                  },
+                  signature: {
+                    type: "string", pattern: "^[A-Za-z0-9_-]{86}$",
+                    description: "Base64url Ed25519 signature of the decoded JSON bytes.",
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          "200": { description: "Evidence verified, promotion still held" },
+          "400": { description: "Malformed envelope" },
+          "401": { description: "Administrator credentials required" },
+          "409": { description: "Evidence rejected, expired, replayed or inconsistent" },
+        },
+      },
+    },
     "/api/v1/admin/leadership/promote": {
       post: {
         operationId: "promoteLeadershipCandidate",

@@ -1,3 +1,4 @@
+import { createPublicKey, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 
@@ -73,6 +74,7 @@ const environmentSchema = z.object({
   WITNESS_CANDIDATE_TOKENS_FILE: z.string().min(1),
   WITNESS_ADMIN_TOKEN_FILE: z.string().min(1),
   WITNESS_SIGNING_PRIVATE_KEY_FILE: z.string().min(1),
+  WITNESS_RECOVERY_ATTESTOR_PUBLIC_KEY_FILE: z.string().min(1).optional(),
   WITNESS_LOG_LEVEL: z
     .enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"])
     .default("info"),
@@ -147,6 +149,7 @@ export type WitnessConfig = {
   candidateTokens: Record<string, string>;
   adminToken: string;
   signingPrivateKey: string;
+  recoveryAttestorPublicKey?: KeyObject;
   logLevel: z.infer<typeof environmentSchema>["WITNESS_LOG_LEVEL"];
 };
 
@@ -236,7 +239,20 @@ export function loadConfig(
   const signingPrivateKey = privateKey(
     parsed.WITNESS_SIGNING_PRIVATE_KEY_FILE,
   );
+  let recoveryAttestorPublicKey: KeyObject | undefined;
+  if (parsed.WITNESS_RECOVERY_ATTESTOR_PUBLIC_KEY_FILE) {
+    const pem = readFileSync(parsed.WITNESS_RECOVERY_ATTESTOR_PUBLIC_KEY_FILE, "utf8");
+    if (!pem.trim().startsWith("-----BEGIN PUBLIC KEY-----")) {
+      throw new Error("recovery attestor requires a PEM public key");
+    }
+    recoveryAttestorPublicKey = createPublicKey(pem);
+    if (recoveryAttestorPublicKey.asymmetricKeyType !== "ed25519" ||
+        recoveryAttestorPublicKey.equals(createPublicKey(signingPrivateKey))) {
+      throw new Error("recovery attestor must use an independent Ed25519 key");
+    }
+  }
   return {
+    ...(recoveryAttestorPublicKey ? { recoveryAttestorPublicKey } : {}),
     host: parsed.WITNESS_TAILSCALE_IP ?? parsed.WITNESS_BIND_IP!,
     port: parsed.WITNESS_PORT,
     witnessHostId: parsed.WITNESS_HOST_ID,

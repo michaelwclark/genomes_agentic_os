@@ -252,6 +252,7 @@ export type AuditRecord = {
     | "config_digest_rotation_prepared"
     | "config_digest_rotation_aborted"
     | "config_digest_rotated"
+    | "recovery_preflight"
     | "promotion_committed"
     | "failback_reseed_authorized"
     | "failback_planned"
