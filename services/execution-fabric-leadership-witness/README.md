@@ -29,7 +29,7 @@ disabled, and the topology makes no split-brain-safety claim.
 - Promotion requires the expected leader and epoch, expiry of the current
   leader's complete proof-lease window, and a fresh healthy candidate inside
   the configured replica-lag, timeline, WAL, and config-digest bounds.
-- Each transfer uses a caller-owned `promotionId`, increments the epoch exactly
+- Each promotion uses a caller-owned `promotionId`, increments the epoch exactly
   once, and atomically stores an identity-bound signed fence receipt. Exact
   replays and receipt lookup recover a lost API response without a second CAS.
 - Failback is always manual. Its short-lived one-use plan is bound to a
@@ -89,10 +89,25 @@ receipt ID, expiry, policy digest, and Ed25519 signature before admitting work.
 A status poll cannot extend the last leader observation. The signed proof
 expires at the earliest of the observation deadline, the signing lifetime,
 and any degraded authority deadline. With no leader report or a stale report,
-status remains readable but its proof is already expired. Consumers must verify
-expiry on every mutation. A lost witness storage lease stops proof issuance.
+multi-host status remains readable with an expired proof. Standalone primary
+status rejects renewal with HTTP 409. Consumers must verify expiry on every
+mutation. A lost witness storage lease stops proof issuance.
 Do not shorten the configured freshness interval on a running cluster. During
 an upgrade or rollback, hold writers until all prior proofs have expired.
+
+Promotion and manual failback require **more than 30 seconds** left on the
+signed proof immediately before the store commit. Both installers use
+`fabric_api_post` in `installers/execution-fabric/bin/_lib.sh` with a 30-second
+request timeout. The reserve allows for response delivery and local verification.
+`verify-leadership-receipt.mjs` rejects equality at expiry. The reserve never
+shortens the old leader's lease or extends the new proof. If time runs short,
+the witness rejects the transfer before changing the epoch or consuming the
+plan. Obtain a fresh streaming report and recheck the plan and approval.
+A freshness interval of 30 seconds or less prevents transfers.
+
+The reserve cannot cover arbitrary delays or clock skew. Promotion replay
+returns the original receipt even after restart. If verification fails, keep
+writers held and reconcile the witness epoch and database roles before recovery.
 
 The recovery preflight is an optional diagnostic for a disconnected replica.
 It never changes the epoch, releases work, or substitutes for streaming

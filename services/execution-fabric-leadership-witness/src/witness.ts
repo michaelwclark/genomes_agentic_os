@@ -32,6 +32,10 @@ import {
   type WitnessStore,
 } from "./store.js";
 
+// Both installer transfers use fabric_api_post (--max-time 30). The verifier
+// requires a strictly future expiry, including after a delayed response.
+const TRANSFER_VERIFICATION_MS = 30_000;
+
 export class WitnessConflictError extends Error {
   constructor(message: string) {
     super(message);
@@ -218,6 +222,33 @@ export class LeadershipWitness {
     return { eligible: reasons.length === 0, reasons };
   }
 
+  private proofExpiryMs(
+    issued: number,
+    observedAtEpoch: number | undefined,
+    degradedUntil: string | null,
+  ): number {
+    // A read is not a heartbeat. Never issue a proof valid beyond the same
+    // observation that the atomic promotion guard uses to fence this leader.
+    const ttl = this.config.candidateFreshnessSeconds * 1000;
+    return Math.min(
+      issued + ttl,
+      observedAtEpoch === undefined ? issued : observedAtEpoch * 1000 + ttl,
+      degradedUntil === null ? Infinity : Date.parse(degradedUntil),
+    );
+  }
+
+  private transferCommitEpoch(expiresAtMs: number): number {
+    // Sample after signing, immediately before the synchronous store CAS.
+    // Never subtract the reserve from the outgoing leader's lease.
+    const now = this.now().getTime();
+    if (!(expiresAtMs - now > TRANSFER_VERIFICATION_MS)) {
+      throw new WitnessConflictError(
+        "insufficient proof lifetime for transfer verification",
+      );
+    }
+    return Math.floor(now / 1000);
+  }
+
   private leadershipToken(
     leader: string,
     epoch: number,
@@ -227,16 +258,11 @@ export class LeadershipWitness {
     degradedUntil: string | null,
     configDigest: string,
     observedAtEpoch: number | undefined,
-  ): string {
-    // A read is not a heartbeat. Never issue a proof valid beyond the same
-    // observation that the atomic promotion guard uses to fence this leader.
-    const issued = Date.parse(occurredAt);
-    const ttl = this.config.candidateFreshnessSeconds * 1000;
-    const expiresAt = new Date(Math.min(
-      issued + ttl,
-      observedAtEpoch === undefined ? issued : observedAtEpoch * 1000 + ttl,
-      degradedUntil === null ? Infinity : Date.parse(degradedUntil),
-    )).toISOString();
+  ): { token: string; expiresAtMs: number } {
+    const expiresAtMs = this.proofExpiryMs(
+      Date.parse(occurredAt), observedAtEpoch, degradedUntil,
+    );
+    const expiresAt = new Date(expiresAtMs).toISOString();
     const payload = Buffer.from(
       JSON.stringify({
         v: 2,
@@ -256,7 +282,7 @@ export class LeadershipWitness {
       Buffer.from(payload),
       this.config.signingPrivateKey,
     ).toString("base64url");
-    return `v2.${payload}.${signature}`;
+    return { token: `v2.${payload}.${signature}`, expiresAtMs };
   }
 
   private configRotationPreparationToken(
@@ -466,6 +492,8 @@ export class LeadershipWitness {
         `standalone-primary proof renewal rejected: ${standaloneEligibility.reasons.join(",")}`,
       );
     }
+    const sampledAt = this.timestamp();
+    const sampledMs = Date.parse(sampledAt);
     const promotionAllowed =
       !standalonePrimary &&
       leaderHasBaseline &&
@@ -473,10 +501,11 @@ export class LeadershipWitness {
       candidates.some(
         (candidate) =>
           candidate.candidate !== state.currentLeader &&
-          this.eligibility(candidate, state, nowEpoch).eligible,
+          this.eligibility(candidate, state, nowEpoch).eligible &&
+          this.proofExpiryMs(sampledMs, candidate.observedAtEpoch, null) -
+            sampledMs > TRANSFER_VERIFICATION_MS,
       );
-    const sampledAt = this.timestamp();
-    const leadershipToken = this.leadershipToken(
+    const { token: leadershipToken } = this.leadershipToken(
       state.currentLeader,
       state.fabricEpoch,
       `status:${state.fenceDigest}`,
@@ -1473,7 +1502,7 @@ export class LeadershipWitness {
               (request.degradedDurationSeconds ?? 0) * 1000,
           ).toISOString()
         : null;
-    const fenceToken = this.leadershipToken(
+    const { token: fenceToken, expiresAtMs } = this.leadershipToken(
       request.candidate,
       nextEpoch,
       receiptId,
@@ -1516,6 +1545,7 @@ export class LeadershipWitness {
       committedAt: occurredAt,
     };
     try {
+      const commitEpoch = this.transferCommitEpoch(expiresAtMs);
       return await this.store.promote({
         promotionId: request.promotionId,
         requestDigest,
@@ -1523,9 +1553,7 @@ export class LeadershipWitness {
         expectedEpoch: request.expectedEpoch,
         candidate: request.candidate,
         configDigest: state.configDigest,
-        freshAfterEpoch:
-          Math.floor(this.now().getTime() / 1000) -
-          this.config.candidateFreshnessSeconds,
+        freshAfterEpoch: commitEpoch - this.config.candidateFreshnessSeconds,
         maxReplicaLagBytes: this.config.maxReplicaLagBytes,
         expectedTimelineId: state.timelineId,
         expectedLeaderWalPosition: state.leaderWalPosition,
@@ -1535,9 +1563,9 @@ export class LeadershipWitness {
         ),
         expectedUpstreamSystemId: state.upstreamSystemId,
         leaderBaselineFreshAfterEpoch:
-          nowEpoch - this.config.leaderBaselineMaxAgeSeconds,
+          commitEpoch - this.config.leaderBaselineMaxAgeSeconds,
         receiverFreshAfterEpoch:
-          nowEpoch - this.config.candidateFreshnessSeconds,
+          commitEpoch - this.config.candidateFreshnessSeconds,
         nextState,
         receipt,
         audit: {
@@ -1826,7 +1854,7 @@ export class LeadershipWitness {
     const occurredAt = this.timestamp();
     const receiptId = this.randomId();
     const nextEpoch = plan.expectedEpoch + 1;
-    const fenceToken = this.leadershipToken(
+    const { token: fenceToken, expiresAtMs } = this.leadershipToken(
       plan.to,
       nextEpoch,
       receiptId,
@@ -1851,12 +1879,13 @@ export class LeadershipWitness {
       degradedIncidentDigest: null,
     };
     try {
+      const commitEpoch = this.transferCommitEpoch(expiresAtMs);
       await this.store.commitFailback({
         expectedLeader: plan.expectedLeader,
         expectedEpoch: plan.expectedEpoch,
         candidate: plan.to,
         configDigest: plan.configDigest,
-        freshAfterEpoch: nowEpoch - this.config.candidateFreshnessSeconds,
+        freshAfterEpoch: commitEpoch - this.config.candidateFreshnessSeconds,
         maxReplicaLagBytes: this.config.maxReplicaLagBytes,
         expectedTimelineId: plan.expectedTimelineId,
         expectedLeaderWalPosition: plan.expectedLeaderWalPosition,
@@ -1865,10 +1894,10 @@ export class LeadershipWitness {
         leaderBaselineFreshAfterEpoch:
           plan.leaderBaselineFreshAfterEpoch,
         receiverFreshAfterEpoch:
-          nowEpoch - this.config.candidateFreshnessSeconds,
+          commitEpoch - this.config.candidateFreshnessSeconds,
         nextState,
         planTokenHash: tokenHash,
-        nowEpoch,
+        nowEpoch: commitEpoch,
         audit: {
           auditId: receiptId,
           eventType: "failback_committed",

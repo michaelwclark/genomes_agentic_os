@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createHash, generateKeyPairSync, verify } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteWitnessStore } from "../src/sqlite-store.js";
 import type { WitnessConfig } from "../src/config.js";
 import type { CandidateUpdate, PromotionRequest } from "../src/contracts.js";
 import { InMemoryWitnessStore } from "../src/store.js";
@@ -52,11 +56,13 @@ const standaloneOperatorOverride = {
   },
 };
 
-function fixture(overrides: Partial<WitnessConfig> = {}) {
+function fixture(
+  overrides: Partial<WitnessConfig> = {},
+  store = new InMemoryWitnessStore(),
+) {
   let now = new Date("2026-07-24T20:00:00.000Z");
   let id = 0;
   let tokenId = 0;
-  const store = new InMemoryWitnessStore();
   type TestUpdate = Pick<
     CandidateUpdate,
     "healthy" | "replicaLagBytes" | "configDigest"
@@ -978,6 +984,76 @@ describe("leadership witness", () => {
     await expect(witness.promote(takeover)).rejects.toThrow(/candidate_observation_stale/);
   });
 
+  it("keeps the exact observation expiry after 30 seconds of delivery delay", async () => {
+    const { witness, advance } = fixture();
+    await witness.initialize();
+    await witness.updateCandidate("genomesbox", healthy);
+    advance(91);
+    await witness.updateCandidate("bigmac", healthy);
+    advance(59.999);
+    expect((await witness.status()).promotionAllowed).toBe(true);
+    const receipt = await witness.promote(takeover);
+    advance(30);
+    const deliveredAt = (await witness.status()).sampledAt;
+    expect(expiration(receipt.fenceToken)).toBe("2026-07-24T20:03:01.000Z");
+    expect(Date.parse(expiration(receipt.fenceToken)) - Date.parse(deliveredAt)).toBe(1);
+  });
+
+  it.each([60, 60.001, 89.999])(
+    "holds promotion after %s seconds without a fresh report",
+    async (age) => {
+      const { witness, advance } = fixture();
+      await witness.initialize();
+      await witness.updateCandidate("genomesbox", healthy);
+      advance(91);
+      await witness.updateCandidate("bigmac", healthy);
+      advance(age);
+      expect((await witness.status()).promotionAllowed).toBe(false);
+      await expect(witness.promote(takeover)).rejects.toThrow(/insufficient proof lifetime/);
+      expect(await witness.status()).toMatchObject({ fabricEpoch: 1, currentLeader: "genomesbox" });
+    },
+  );
+
+  it("preserves a refused promotion ID and the eventual receipt across SQLite restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "witness-transfer-"));
+    const db = join(dir, "witness.sqlite3");
+    const request = { ...takeover, promotionId: "00000000-0000-4000-8000-000000000401" };
+    let store = new SqliteWitnessStore(db, config.clusterId, { allowInitialBootstrap: true });
+    try {
+      const first = fixture({}, store);
+      await first.witness.initialize();
+      await first.witness.updateCandidate("genomesbox", healthy);
+      first.advance(91);
+      await first.witness.updateCandidate("bigmac", healthy);
+      first.advance(60);
+      await expect(first.witness.promote(request)).rejects.toThrow(/insufficient proof lifetime/);
+      await store.close();
+
+      store = new SqliteWitnessStore(db, config.clusterId);
+      const retry = fixture({}, store);
+      retry.advance(152);
+      await retry.witness.initialize();
+      expect(await store.getPromotion(request.promotionId)).toBeNull();
+      expect((await store.getState()).fabricEpoch).toBe(1);
+      await retry.witness.updateCandidate("bigmac", healthy);
+      const receipt = await retry.witness.promote(request);
+      expect(receipt.fabricEpoch).toBe(2);
+      expect(expiration(receipt.fenceToken)).toBe("2026-07-24T20:04:02.000Z");
+      await store.close();
+
+      store = new SqliteWitnessStore(db, config.clusterId);
+      const replay = fixture({}, store);
+      replay.advance(243);
+      await replay.witness.initialize();
+      await expect(replay.witness.promote(request)).resolves.toEqual(receipt);
+      const audit = await replay.witness.audit(20);
+      expect(audit.filter(item => item.eventType === "promotion_committed")).toHaveLength(1);
+    } finally {
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("never extends an explicitly bounded degraded window through status reads", async () => {
     const { witness, advance } = fixture({ maxDegradedPrimarySeconds: 7200 });
     await witness.initialize();
@@ -1331,7 +1407,9 @@ describe("leadership witness", () => {
       }),
     ).rejects.toBeInstanceOf(WitnessConflictError);
 
-    const receipt = await witness.commitFailback({
+    // A valid plan and fresh approval must not consume a near-expiry target.
+    advance(60);
+    const commit = {
       planToken: plan.planToken!,
       approval: {
         planTokenHash: createHash("sha256")
@@ -1339,9 +1417,16 @@ describe("leadership witness", () => {
           .digest("hex"),
         approvalId: "00000000-0000-4000-8000-000000000001",
         approvedBy: "operator-a",
-        approvedAt: "2026-07-24T20:01:31.000Z",
+        approvedAt: "2026-07-24T20:02:31.000Z",
       },
+    };
+    await expect(witness.commitFailback(commit)).rejects.toThrow(/insufficient proof lifetime/);
+    expect(await witness.status()).toMatchObject({ fabricEpoch: 2, currentLeader: "bigmac" });
+    await witness.updateCandidate("genomesbox", {
+      ...healthy, inRecovery: true, timelineId: 2, receiverState: "streaming",
     });
+    const receipt = await witness.commitFailback(commit);
+    expect(expiration(receipt.fenceToken)).toBe("2026-07-24T20:04:01.000Z");
     expect(receipt.decision).toBe("committed");
     expect(receipt.currentLeader).toBe("genomesbox");
     expect(receipt.fabricEpoch).toBe(3);
@@ -1357,19 +1442,7 @@ describe("leadership witness", () => {
       configDigest: config.initialConfigDigest,
     });
 
-    await expect(
-      witness.commitFailback({
-        planToken: plan.planToken!,
-        approval: {
-          planTokenHash: createHash("sha256")
-            .update(plan.planToken!)
-            .digest("hex"),
-          approvalId: "00000000-0000-4000-8000-000000000001",
-          approvedBy: "operator-a",
-          approvedAt: "2026-07-24T20:01:31.000Z",
-        },
-      }),
-    ).rejects.toBeInstanceOf(WitnessNotFoundError);
+    await expect(witness.commitFailback(commit)).rejects.toBeInstanceOf(WitnessNotFoundError);
 
     const audit = await witness.audit(20);
     expect(audit.some((event) => event.eventType === "promotion_committed")).toBe(
