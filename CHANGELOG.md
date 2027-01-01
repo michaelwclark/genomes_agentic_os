@@ -9,7 +9,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-01
+
 ### Added
+
+- Guard recurring monitor schedules with change detection, idle backoff,
+  single-owner dispatch, usage limits and local outcome reporting.
+- Preview local monitor inputs and run admitted read-only Claude triage
+  with one turn and no tools through the packaged harness adapter.
 
 - Add an opt-in boarded synthetic loan profile with a fresh servicing account,
   disabled primary applicant, deterministic account number, completed boarding
