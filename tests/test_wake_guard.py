@@ -136,3 +136,81 @@ def test_schedule_and_worker_cli(tmp_path, capsys, fabric):
     rows = run("schedule", "wake-report")
     done = next(r for r in rows if r["outcome"] == "done")
     assert done["cached"] == 100 and done["uncached"] == 10 and done["measured"] == 1
+
+
+def test_packaged_claude_monitor(tmp_path, monkeypatch, capsys):
+    """Drive the actual installed adapter with an offline provider executable."""
+    from pathlib import Path
+    import subprocess
+
+    root = tmp_path / "os"
+    assert main(["init", "--target", str(root)]) == 0
+    assert main(["runtime", "init", "--root", str(root)]) == 0
+    capsys.readouterr()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(Path(wake_guard.__file__).resolve().parents[1]))
+    monkeypatch.delenv("AGENTIC_HARNESS_FORCE", raising=False)
+    fake = tmp_path / ".local/bin/claude"
+    fake.parent.mkdir(parents=True)
+    fake.write_text(f"#!{sys.executable}\n" + """
+import json, pathlib, sys
+args = sys.argv
+assert args[args.index('--max-turns') + 1] == '1'
+assert args[args.index('--tools') + 1] == ''
+assert '--strict-mcp-config' in args and '--disable-slash-commands' in args
+assert '--no-session-persistence' in args
+prompt = sys.stdin.read()
+assert 'change' in prompt and 'not-for-provider' not in prompt
+with pathlib.Path('calls').open('a') as log:
+    log.write('x')
+print(json.dumps(dict(subtype='success', is_error=False, result='private suggestion', num_turns=1,
+    usage=dict(input_tokens=7, cache_creation_input_tokens=3, cache_read_input_tokens=90, output_tokens=4))))
+""")
+    fake.chmod(0o700)
+    key = emit(root, unrelated="not-for-provider")
+    argv = [sys.executable, "harness/bin/agentic-harness-run", "--harness", "claude",
+            "--model", "fixture", "--monitor-lane", "build"]
+    assert json.loads(subprocess.check_output(argv, cwd=root))["preview"]
+    assert not (root / "calls").exists()
+    registry_path = root / runtime_ops.RUNTIME_REGISTRY
+    registry = yaml.safe_load(registry_path.read_text())
+    for target in registry["execution_targets"]:
+        if target["id"] == "claude_harness":
+            target["status"] = "active"
+    registry["schedules"] = [dict(id="monitor", enabled=True, cadence="every_15_minutes",
+                                  execution_target="script", command=" ".join(argv),
+                                  interim_timeout_sec=20, wake_guard=POLICY)]
+    registry_path.write_text(yaml.safe_dump(registry))
+    assert main(["schedule", "run-due", "--apply", "--root", str(root)]) == 0
+    item = yaml.safe_load(capsys.readouterr().out)["queued"][0]
+    assert item["execution_target"] == "claude_harness"
+    assert main(["runtime", "run-next", "--item-id", item["id"], "--apply", "--root", str(root)]) == 0
+    out = capsys.readouterr().out
+    assert "private suggestion" not in out
+    assert yaml.safe_load(out)["status"] == "done"
+    assert (root / "calls").read_text() == "x"
+    row = next(r for r in wake_guard.report(root) if r["outcome"] == "done")
+    assert (row["cached"], row["uncached"], row["responses"], row["tools"]) == (90, 10, 1, 0)
+    assert "private suggestion" in (root / "state/monitor-results/build" / (key + ".json")).read_text()
+    assert subprocess.run(argv + ["--monitor-fingerprint", key, "--monitor-budget", "{}"], cwd=root).returncode
+    assert (root / "calls").read_text() == "x"
+
+
+def test_monitor_claim_is_bound_and_single_use(tmp_path):
+    key = emit(tmp_path)
+    claim = wake_guard.decide(tmp_path, POLICY, dispatch=key, timeout=60)
+
+    def consume(model="fixture", budget=claim["budget"]):
+        return wake_guard.monitor_input(tmp_path, "build", model, key, budget)
+
+    with pytest.raises(ValueError):
+        consume(model="different")
+    with pytest.raises(ValueError):
+        consume(budget={"tools": 99})
+    emit(tmp_path, available=False)
+    with pytest.raises(ValueError):
+        consume()
+    emit(tmp_path)
+    assert consume()["input"] == {"kind": "review", "head": "a", "delta": "change"}
+    with pytest.raises(ValueError):
+        consume()

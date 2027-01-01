@@ -16,11 +16,12 @@ has no effects on its own during preview. Example schedule fragment:
 
 ```yaml
 execution_target: script
-command: python3 harness/bin/review_adapter.py
+command: python3 harness/bin/agentic-harness-run --harness claude --model sonnet --monitor-lane review
+interim_timeout_sec: 90
 cadence: every_15_minutes
 wake_guard:
   lane: review
-  model: example
+  model: sonnet
   limits:
     wakes: 4
     cached: 500000
@@ -32,13 +33,35 @@ wake_guard:
     failures: 3
 ```
 
-The example adapter is site supplied. Atomically replace
+Atomically replace
 `state/monitor-inputs/review.json` below the installation root. Include only
 stable references and the smallest resumable checkpoint:
 
 ```json
 {"kind":"fix","head":"rev-b","delta":"finding-2","available":true,"approved":true}
 ```
+
+### Packaged read-only triage
+
+Use the Python interpreter with this release installed. From the installed root,
+run the example command directly to preview only the event kind and fingerprint.
+No model is called. Scheduled execution requires an approved active Claude
+target and a one-use claim issued by the local worker. The adapter consumes the
+claim atomically, checks the lane, model, budget, deadline and current fingerprint,
+then sends only kind, head and delta as untrusted input. Use sanitized deltas.
+Select an approved model and use the same label in both places.
+
+The adapter asks Claude for one suggestion with a single turn, no tools,
+no MCP servers, no skills and no session persistence. Keep the target disabled
+unless the installed CLI supports these controls. It saves a bounded suggestion
+under `state/monitor-results/<lane>/<fingerprint>.json` for local review.
+Treat the suggestion as untrusted data. No follow-on command runs. Cache writes
+count as uncached input. A token overrun fails the action and counts against
+the next admission. The CLI supplies token counts only after completion.
+Direct Codex tasks, raw shell wrappers and external chat timers need their own
+integration. No provider configuration or existing schedule is switched on.
+
+### Snapshot and custom adapter contract
 
 Use `review`, `fix`, `test` or `resume` for work. Change the delta when relevant
 inputs or the next action change. Exclude timestamps, poll counters and owner

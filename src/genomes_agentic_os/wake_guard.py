@@ -153,7 +153,8 @@ def _decide(root, policy, preview, dispatch, timeout):
                 state.setdefault("used", []).append(override["id"])
             result["budget"] = {k: limits[k] if forced else remaining[k] for k in metrics[1:]}
             state.pop("pending", None)
-            state.update(owner=uuid4().hex, until=now + timeout + 60)
+            state.update(owner=uuid4().hex, until=now + timeout + 60, model=model,
+                         adapter_ticket=[key, result["budget"]], deadline=now + timeout)
             result.update(owner=state["owner"], lane=lane, failures=limits["failures"])
         if not preview:
             _save(db, lane, state, now, reason)
@@ -182,6 +183,8 @@ def finish(root, claim, execution):
             return
         state.pop("owner")
         state.pop("until")
+        state.pop("adapter_ticket", None)
+        state.pop("deadline", None)
         if execution.get("ok"):
             state["done"] = (state.get("done", []) + [claim["fingerprint"]])[-128:]
             state.update(errors=0, pause=0)
@@ -193,3 +196,23 @@ def finish(root, claim, execution):
             state["pause"] = now + 3600
         outcome = "done" if execution.get("ok") else "failed"
         _save(db, lane, state, now, outcome, usage)
+
+
+def monitor_input(root, lane, model, fingerprint, budget):
+    """Bind the installed harness to one scheduler claim and one immutable input."""
+    _, _, _, event, key = _snapshot(root, {"lane": lane, "model": model, "limits": {"context_bytes": 65536}})
+    if fingerprint is None and budget is None:
+        return {"preview": True, "fingerprint": key, "kind": event["kind"]}
+    if (not isinstance(budget, dict) or key != fingerprint or event["kind"] in ("heartbeat", "waiting")
+            or event.get("approved", True) is not True or event.get("available", True) is not True):
+        raise ValueError("non-actionable monitor input")
+    with closing(_connect(root, False)) as db:
+        state = _load(db, lane)
+        seconds = int(state.get("deadline", 0) - time.time()) - 2
+        if (state.get("adapter_ticket") != [key, budget] or state.get("model") != model
+                or not state.get("owner") or seconds < 1):
+            raise ValueError("missing or stale monitor admission")
+        del state["adapter_ticket"]
+        db.execute("UPDATE lanes SET data=? WHERE lane=?", (json.dumps(state), lane))
+        db.commit()
+    return {"timeout": seconds, "input": {k: event[k] for k in ("kind", "head", "delta")}}
