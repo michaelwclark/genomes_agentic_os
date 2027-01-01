@@ -463,6 +463,8 @@ def schedule_queue_now(root: str | Path, schedule_id: str, *, dry_run: bool = Tr
     os_root = expand_path(root)
     registry = _load_yaml(_registry_path(os_root))
     schedule = _validate_schedule(deepcopy(_schedule_by_id(registry, schedule_id)), registry)
+    if "wake_guard" in schedule:
+        raise ValueError("guarded monitors must use schedule run-due")
     if not schedule.get("enabled"):
         raise ValueError(f"schedule must be enabled before queueing: {schedule_id}")
     target = next(

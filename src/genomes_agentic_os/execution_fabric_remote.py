@@ -1732,9 +1732,9 @@ def _run_prepared_worker_item(
         raise TaskExecutionError("dispatch_blocked", blocker, retryable=False)
     timeout_seconds = runtime_ops._dispatch_timeout_seconds(item)
     started_at = _utc_now()
-    execution = runtime_ops._run_local_script(
+    execution = runtime_ops._run_queue_command(
         os_root,
-        str(item.get("command") or ""),
+        item,
         timeout_seconds=timeout_seconds,
     )
     finished_at = _utc_now()
