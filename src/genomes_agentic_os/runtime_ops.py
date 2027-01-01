@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
+from . import wake_guard
 from .execution_fabric_config import ExecutionFabricConfigError
 from .lifecycle import cleanup_terminal_worktrees
 from .runtime_backend import (
@@ -1410,11 +1412,37 @@ def _schedule_run_due_locked(os_root: Path, *, dry_run: bool, mode: str) -> dict
         except ValueError as exc:
             skipped.append({"schedule": schedule_id, "reason": str(exc), "status": "blocked"})
             continue
+        # Inspect a compact local delta during idle backoff. Never advance a future
+        # operator start time or run a disabled/manual schedule for this shortcut.
+        if (not due and "wake_guard" in schedule and schedule.get("monitor_idle_until")
+                and schedule["monitor_idle_until"] == schedule.get("next_due_at")
+                and schedule.get("cadence") != "manual"):
+            if wake_guard.decide(os_root, schedule["wake_guard"], preview=True)["reason"] == "ready":
+                schedule["next_due_at"] = _iso(now)
+                due = True
         if not due:
             skipped.append({"schedule": schedule_id, "reason": "not due", "next_due_at": schedule.get("next_due_at")})
             continue
+        monitor = None
+        if "wake_guard" in schedule:
+            gate = _runtime_gate(schedule, registry, dry_run=False)
+            if gate["status"] != "queued" or schedule.get("execution_target") != "script" or not schedule.get("command"):
+                skipped.append({"schedule": schedule_id, "reason": "monitor requires an approved script"})
+                continue
+            schedule.pop("monitor_idle_until", None)
+            monitor = wake_guard.decide(os_root, schedule["wake_guard"], preview=dry_run)
+            if monitor["reason"] != "ready":
+                skipped.append({"schedule": schedule_id, **monitor})
+                if not dry_run:
+                    schedule["next_due_at"] = _iso(now + timedelta(seconds=monitor["retry_seconds"]))
+                    if monitor["reason"] in {"waiting", "heartbeat", "duplicate", "hold"}:
+                        schedule["monitor_idle_until"] = schedule["next_due_at"]
+                    registry_changed = True
+                continue
         due_at = _due_at_for_schedule(schedule, now)
         idempotency_key = f"schedule:{schedule_id}:{due_at}"
+        if monitor:
+            idempotency_key += ":" + monitor["fingerprint"]
         item_id = f"queue_{_digest(idempotency_key)}"
         gate = _runtime_gate(schedule, registry, dry_run=dry_run)
         status = str(gate["status"])
@@ -1457,6 +1485,10 @@ def _schedule_run_due_locked(os_root: Path, *, dry_run: bool, mode: str) -> dict
             or (isinstance(schedule.get("supervisor"), dict) and schedule["supervisor"].get("priority_dispatch"))
             else 0,
         }
+        if monitor:
+            item["monitor_fingerprint"] = monitor["fingerprint"]
+            item["monitor_host"] = socket.gethostname()
+            item["monitor_lane"] = schedule["wake_guard"]["lane"]
         if schedule.get("interim_timeout_sec") is not None:
             item["timeout_seconds"] = int(schedule["interim_timeout_sec"])
         item = _prepare_queue_item(os_root, item)
@@ -2141,6 +2173,33 @@ def _run_governed_subprocess_script(root: Path, command: str, *, timeout_seconds
         "terminal_receipt": state.get("terminal_receipt"),
         "external_effect": "local script executed" if ok else "local script failed",
     }
+
+
+def _run_queue_command(root: Path, item: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
+    command = str(item.get("command") or "")
+    if not {"monitor_fingerprint", "monitor_host", "monitor_lane"}.intersection(item):
+        return _run_local_script(root, command, timeout_seconds=timeout_seconds)
+    registry = _registry(root)
+    schedule = next((s for s in registry.get("schedules", []) if s.get("id") == item.get("ref")), {})
+    policy = schedule.get("wake_guard")
+    if (not item.get("monitor_fingerprint") or item.get("monitor_host") != socket.gethostname()
+            or not isinstance(policy, dict)
+            or policy.get("lane") != item.get("monitor_lane") or not schedule.get("enabled")
+            or command != schedule.get("command") or schedule.get("execution_target") != "script"
+            or _runtime_gate(schedule, registry, dry_run=False)["status"] != "queued"):
+        return {"supported": True, "ok": False, "command": command, "errors": ["monitor contract changed"],
+                "warnings": [], "external_effect": "none"}
+    claim = wake_guard.decide(root, policy, dispatch=item["monitor_fingerprint"], timeout=timeout_seconds)
+    if "owner" not in claim:
+        reason = claim["reason"]
+        errors = [reason] if reason in {"invalid-monitor-state", "uncertain"} else []
+        return {"supported": True, "ok": not errors, "command": command, "errors": errors,
+                "warnings": [reason], "external_effect": "none", "monitor_skip": reason}
+    budget = shlex.quote(json.dumps(claim["budget"], separators=(",", ":")))
+    guarded = f"{command} --monitor-fingerprint {claim['fingerprint']} --monitor-budget {budget}"
+    result = _run_local_script(root, guarded, timeout_seconds=timeout_seconds)
+    wake_guard.finish(root, claim, result)
+    return result
 
 
 def _run_local_script(
@@ -2971,7 +3030,7 @@ def _runtime_run_next_filesystem(root: Path, *, dry_run: bool = True, item_id: s
         },
     )
 
-    execution = _run_local_script(os_root, str(item.get("command")), timeout_seconds=timeout_seconds)
+    execution = _run_queue_command(os_root, item, timeout_seconds=timeout_seconds)
     finished_at = _now()
     status = "done" if execution["supported"] and execution["ok"] else "failed"
     external_effect = execution.get("external_effect") or ("local script executed" if execution.get("ok") else "local script failed")
@@ -3098,7 +3157,7 @@ def _execute_prepared_execution_fabric_dispatch(
     worker_pool = str(item.get("worker_pool") or "default")
 
     started_at = _now()
-    execution = _run_local_script(os_root, str(item.get("command")), timeout_seconds=timeout_seconds)
+    execution = _run_queue_command(os_root, item, timeout_seconds=timeout_seconds)
     finished_at = _now()
     status = "done" if execution["supported"] and execution["ok"] else "failed"
     failure = _execution_failure_class(execution) if status == "failed" else {

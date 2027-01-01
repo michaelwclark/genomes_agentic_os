@@ -1126,6 +1126,12 @@ Status: **OK** (rc 0)
 
 ---
 
+### `schedule wake-report`
+
+Read local [guarded monitor](monitor-wakes.md) decisions and usage for the
+last 24 hours as JSON, grouped by lane, host, model and outcome. Accepts
+`--root`. A missing ledger returns an empty list.
+
 ### `integration list`
 
 List all configured integrations and their status.

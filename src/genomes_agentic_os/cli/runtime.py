@@ -913,6 +913,13 @@ def handle_schedule_queue_now(args: argparse.Namespace) -> int:
     return 0 if result.get("readback", {}).get("ok") and result.get("status") != "blocked" else 1
 
 
+def handle_wake_report(args: argparse.Namespace) -> int:
+    from ..wake_guard import report
+
+    print(json.dumps(report(Path(args.root).expanduser().resolve()), sort_keys=True))
+    return 0
+
+
 def handle_schedule_run_due(args: argparse.Namespace) -> int:
     print(format_runtime_result(schedule_run_due(args.root, dry_run=not args.apply)))
     return 0
@@ -1369,6 +1376,9 @@ def register(subparsers) -> None:
     _add_safe_mutation_mode(schedule_queue_now_parser)
     _add_json_arg(schedule_queue_now_parser)
     schedule_queue_now_parser.set_defaults(handler=handle_schedule_queue_now)
+    wake_report = schedule_subparsers.add_parser("wake-report", help="Show 24 hours of local monitor outcomes.")
+    wake_report.add_argument("--root", default=DEFAULT_ROOT)
+    wake_report.set_defaults(handler=handle_wake_report)
     schedule_run_due_parser = schedule_subparsers.add_parser("run-due", help="Queue due schedules without executing external effects.")
     schedule_run_due_parser.add_argument("--root", default=DEFAULT_ROOT, help="Installed OS root path.")
     schedule_run_due_mode = schedule_run_due_parser.add_mutually_exclusive_group()

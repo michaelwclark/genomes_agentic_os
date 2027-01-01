@@ -1961,6 +1961,19 @@ These root rules apply unless a narrower layer provides a stricter rule.
 - Pause and resume the same run for unavailable VPN, environment, provider, authentication, rate limit, or operator decision; do not create retry-failure storms.
 - Render and validate governed artifacts before approved external apply, then read back and receipt the provider result.
 
+## Recurring Model Work
+
+- Give one owner the work for each lane. Aggregate status locally. Timer ticks,
+  waiting and unchanged evidence must never wake a model or fan out messages.
+- For scheduled monitors use the runtime registry wake_guard contract and
+  schedule wake-report. Treat changed code, a new finding or a resumable
+  checkpoint as a separate action even when an external check is still pending.
+- Carry a bounded checkpoint with the changed references, evidence and next
+  action. Reuse prior review and test receipts for identical inputs. Scope
+  checks to the change unless a release gate or new evidence requires more.
+- Checkpoint before reaching tool, response or token limits. Pause on missing
+  approval or provider capacity. Record a reason for any budget exception.
+
 ## Managed Execution Rules
 
 - When Execution Fabric is enabled, every managed workflow and automation
@@ -2085,6 +2098,7 @@ the source of truth by themselves.
 | `agentic-os route` | Route a request to a domain or workflow. | Use before creating new work. |
 | `agentic-os context build` | Build a deterministic context packet. | Use for handoffs and repeatable runs. |
 | `agentic-os project onboard` | Create or repair a project-local agent/config surface. | Additive by default. |
+| `agentic-os schedule wake-report` | Show guarded monitor outcomes and measured usage by lane, host and model. | Local 24-hour readback. |
 | `harness/bin/agentic-os-quiet-run` | Run long local commands with file-backed state. | Use for tests, setup, watchers, and slow waits. |
 | `agentic-os cockpit snapshot/build/open` | Build or open the read-only local engineering cockpit. | Generates disposable JSON/HTML under the canonical report root. |
 | `agentic-os gui snapshot/transcript/open` | Inspect or open AgenticOSGui's native Claude/Codex conversation surface. | Provider stores remain read-only; interactive actions stay behind desktop IPC. |
